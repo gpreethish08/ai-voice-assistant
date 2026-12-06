@@ -59,7 +59,7 @@ body{
   padding:calc(14px + env(safe-area-inset-top,0px)) 16px calc(14px + env(safe-area-inset-bottom,0px));
   transition:opacity .55s ease,transform .55s ease;
 }
-#hero{justify-content:center;text-align:center;gap:22px}
+#hero{justify-content:center;text-align:center;gap:24px}
 #authScreen{
   justify-content:center;
   opacity:0;
@@ -118,18 +118,8 @@ h1{
   background-clip:text;
   color:transparent;
 }
-.pills{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
-.pill{
-  border:1px solid var(--bd);
-  background:var(--card);
-  box-shadow:var(--sh);
-  padding:6px 13px;
-  border-radius:20px;
-  font-size:13px;
-  color:var(--tx);
-  backdrop-filter:blur(10px);
-}
 .go{
+  margin-top:8px;
   border:0;
   border-radius:30px;
   padding:14px 36px;
