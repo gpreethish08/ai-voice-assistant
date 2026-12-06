@@ -112,9 +112,9 @@ HARD_CURRENT_RE = re.compile(
 
 
 def redact_secrets(text: str) -> str:
-    """Redact API keys, Supabase tokens, and bearer tokens from strings."""
+    """Redact API keys, Supabase tokens, JWTs, and bearer tokens from strings."""
     return re.sub(
-        r"(sb_secret_|sb_publishable_|gsk_|AQ\.|Bearer\s+)[A-Za-z0-9._\-]+",
+        r"(sb_secret_|sb_publishable_|gsk_|AQ\.|Bearer\s+|eyJ[A-Za-z0-9._\-]+\.)[A-Za-z0-9._\-]+",
         "[REDACTED]",
         text,
     )
@@ -138,6 +138,55 @@ def _is_missing_table_error(exc: Exception, table: str) -> bool:
 def _is_missing_kind_column(exc: Exception) -> bool:
     msg = str(exc).lower()
     return "kind" in msg and ("42703" in msg or "pgrst204" in msg or "column" in msg)
+
+
+def is_missing_rpc_error(exc: Exception) -> bool:
+    """Return True when PostgREST reports the rate-limit RPC function is absent."""
+    if isinstance(exc, AttributeError):
+        return True
+    msg = str(exc).lower()
+    return (
+        "pgrst202" in msg
+        or "42883" in msg
+        or "could not find the function" in msg
+        or ("function" in msg and "does not exist" in msg)
+    )
+
+
+def classify_supabase_error(exc: Exception) -> str:
+    """Classify a Supabase/PostgREST exception category for backend logging."""
+    msg = str(exc).lower()
+    if isinstance(exc, HTTPException) and "missing_env" in str(exc.detail).lower():
+        return "missing_env_var"
+    if _is_missing_table_error(exc, "rate_limits") or "pgrst205" in msg or "42p01" in msg or "could not find the table" in msg:
+        return "table_missing"
+    if is_missing_rpc_error(exc):
+        return "function_missing"
+    if "pgrst204" in msg or "42703" in msg or ("column" in msg and ("does not exist" in msg or "could not find" in msg)):
+        return "wrong_column"
+    if any(k in msg for k in ("42501", "permission denied", "invalid api key", "invalid jwt", "jwt", "unauthorized", "401", "403", "apikey")):
+        return "auth_error"
+    if any(k in msg for k in ("timeout", "timed out", "connect", "getaddrinfo", "name or service not known", "connection refused", "network")):
+        return "connection_error"
+    return "database_error"
+
+
+def format_wait_duration(seconds: int) -> str:
+    """Format a positive wait duration in human-readable units."""
+    secs = max(1, int(seconds))
+    if secs == 1:
+        return "1 second"
+    if secs < 60:
+        return f"{secs} seconds"
+    total_mins = (secs + 59) // 60
+    if total_mins < 60:
+        return "1 minute" if total_mins == 1 else f"{total_mins} minutes"
+    hours, mins = divmod(total_mins, 60)
+    h_part = "1 hour" if hours == 1 else f"{hours} hours"
+    if mins == 0:
+        return h_part
+    m_part = "1 minute" if mins == 1 else f"{mins} minutes"
+    return f"{h_part} {m_part}"
 
 
 def _increment_rate_row(

@@ -2,9 +2,10 @@ import asyncio
 import base64
 import functools
 import io
+import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -12,7 +13,7 @@ import edge_tts
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from google import genai
 from google.genai import types
 from groq import Groq
@@ -38,12 +39,13 @@ from study_config import (
     TANGLISH_HINTS,
     XLINK_NS,
     _increment_rate_row,
-    _is_missing_kind_column,
-    _is_missing_table_error,
     _parse_iso_utc,
+    classify_supabase_error,
     clean_spoken_text,
     format_supabase_error,
+    format_wait_duration,
     guess_audio_filename,
+    is_missing_rpc_error,
     looks_tanglish,
     make_chat_title,
     next_turn_timestamps,
@@ -52,6 +54,11 @@ from study_config import (
     sanitize_svg,
     should_use_search,
 )
+
+logger = logging.getLogger("study_buddy")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+logger.setLevel(logging.INFO)
 
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
@@ -158,13 +165,17 @@ def _cached_supabase_client(url: str, key: str) -> Client:
 
 
 def get_supabase_client() -> Client:
-    url = os.getenv("SUPABASE_URL", "").strip() or SUPABASE_URL
-    key = os.getenv("SUPABASE_KEY", "").strip() or SUPABASE_KEY
-    if not url or not key:
+    url = os.getenv("SUPABASE_URL", SUPABASE_URL).strip()
+    key = os.getenv("SUPABASE_KEY", SUPABASE_KEY).strip()
+    missing = [name for name, val in (("SUPABASE_URL", url), ("SUPABASE_KEY", key)) if not val]
+    if missing:
+        logger.error("Supabase configuration error [missing_env_var]: missing %s", ", ".join(missing))
         raise HTTPException(
-            status_code=500,
-            detail="SUPABASE_URL and SUPABASE_KEY must be configured",
+            status_code=503,
+            detail="Service busy, try again in a minute.",
         )
+    if key.startswith("sb_publishable_"):
+        logger.warning("SUPABASE_KEY appears to be a publishable key instead of the secret key.")
     return _cached_supabase_client(url, key)
 
 
@@ -183,6 +194,10 @@ def verify_supabase_token(token: str) -> AuthenticatedUser:
     except HTTPException:
         raise
     except Exception as exc:
+        reason = classify_supabase_error(exc)
+        if reason in ("connection_error", "missing_env_var"):
+            logger.error("Auth check failed [%s]: %s", reason, redact_secrets(str(exc)), exc_info=True)
+            raise HTTPException(status_code=503, detail="Service busy, try again in a minute.") from exc
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired session. Please log in again.",
@@ -199,17 +214,76 @@ async def require_user(authorization: str | None = Header(default=None)) -> Auth
     return await asyncio.to_thread(verify_supabase_token, token)
 
 
+def _log_and_raise_rate_limit_unavailable(exc: Exception, user_id: str, stage: str) -> None:
+    reason = classify_supabase_error(exc)
+    logger.error(
+        "Rate limit check failed [%s] stage=%s user=%s: %s",
+        reason,
+        stage,
+        user_id,
+        redact_secrets(str(exc)),
+        exc_info=True,
+    )
+    raise HTTPException(status_code=503, detail="Service busy, try again in a minute.") from exc
+
+
+def _raise_rate_limit_exceeded(limit_reason: str, retry_after_sec: int) -> None:
+    retry_sec = max(1, int(retry_after_sec))
+    wait_str = format_wait_duration(retry_sec)
+    if limit_reason == "day_limit":
+        detail = f"Daily limit reached ({RATE_LIMIT_PER_DAY} requests per day). Please try again in {wait_str}."
+    else:
+        detail = f"You are going too fast ({RATE_LIMIT_PER_MINUTE} requests per minute). Please wait {wait_str} and try again."
+    raise HTTPException(
+        status_code=429,
+        detail=detail,
+        headers={"Retry-After": str(retry_sec)},
+    )
+
+
 def check_rate_limit(user_id: str) -> None:
     sb = get_supabase_client()
+
+    # 1. Preferred atomic check + increment via PostgreSQL RPC
+    try:
+        rpc_res = sb.rpc(
+            "check_and_increment_rate_limit",
+            {
+                "p_user_id": user_id,
+                "p_kind": "api",
+                "p_minute_limit": RATE_LIMIT_PER_MINUTE,
+                "p_day_limit": RATE_LIMIT_PER_DAY,
+            },
+        ).execute()
+    except Exception as exc:
+        if not is_missing_rpc_error(exc):
+            _log_and_raise_rate_limit_unavailable(exc, user_id, "rpc")
+        logger.warning(
+            "Rate limit RPC missing [function_missing]; falling back to rate_limits table: %s",
+            redact_secrets(str(exc)),
+        )
+    else:
+        rows = getattr(rpc_res, "data", None)
+        row = rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else None)
+        if isinstance(row, dict) and "allowed" in row:
+            if not bool(row.get("allowed")):
+                _raise_rate_limit_exceeded(
+                    str(row.get("limit_reason") or "minute_limit"),
+                    int(row.get("retry_after_seconds") or 1),
+                )
+            return
+        logger.error("Rate limit RPC returned invalid payload user=%s payload=%r", user_id, rows)
+        raise HTTPException(status_code=503, detail="Service busy, try again in a minute.")
+
+    # 2. Fallback query path against public.rate_limits (still fails closed on any error)
     now = datetime.now(timezone.utc)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     minute_start = now.replace(second=0, microsecond=0)
 
-    use_kind = True
     try:
         rows = (
             sb.table("rate_limits")
-            .select("*")
+            .select("id,user_id,kind,window_start,count")
             .eq("user_id", user_id)
             .eq("kind", "api")
             .gte("window_start", day_start.isoformat())
@@ -218,45 +292,30 @@ def check_rate_limit(user_id: str) -> None:
             or []
         )
     except Exception as exc:
-        if _is_missing_table_error(exc, "rate_limits"):
-            return
-        if _is_missing_kind_column(exc):
-            use_kind = False
-            rows = (
-                sb.table("rate_limits")
-                .select("*")
-                .eq("user_id", user_id)
-                .gte("window_start", day_start.isoformat())
-                .execute()
-                .data
-                or []
-            )
-        else:
-            raise HTTPException(status_code=502, detail="Could not verify rate limit.") from exc
+        _log_and_raise_rate_limit_unavailable(exc, user_id, "select")
 
     api_rows = []
     for r in rows:
         ws = _parse_iso_utc(str(r.get("window_start")))
-        if not use_kind and ws.microsecond == 1:
-            continue
         api_rows.append((ws, r))
 
     day_count = sum(int(r.get("count") or 0) for _, r in api_rows)
     if day_count >= RATE_LIMIT_PER_DAY:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Daily limit reached ({RATE_LIMIT_PER_DAY} requests per day). Please come back tomorrow.",
-        )
+        next_day = day_start + timedelta(days=1)
+        retry_sec = max(1, int((next_day - now).total_seconds() + 0.999))
+        _raise_rate_limit_exceeded("day_limit", retry_sec)
 
     minute_row = next((r for ws, r in api_rows if ws == minute_start), None)
     minute_count = int(minute_row.get("count") or 0) if minute_row else 0
     if minute_count >= RATE_LIMIT_PER_MINUTE:
-        raise HTTPException(
-            status_code=429,
-            detail=f"You are going too fast ({RATE_LIMIT_PER_MINUTE} requests per minute). Please wait a moment and try again.",
-        )
+        next_min = minute_start + timedelta(minutes=1)
+        retry_sec = max(1, int((next_min - now).total_seconds() + 0.999))
+        _raise_rate_limit_exceeded("minute_limit", retry_sec)
 
-    _increment_rate_row(sb, user_id, minute_start.isoformat(), "api", minute_row, use_kind)
+    try:
+        _increment_rate_row(sb, user_id, minute_start.isoformat(), "api", minute_row, True)
+    except Exception as exc:
+        _log_and_raise_rate_limit_unavailable(exc, user_id, "write")
 
 
 async def require_rate_limited_user(
@@ -267,16 +326,45 @@ async def require_rate_limited_user(
 
 
 def try_consume_search_quota(user_id: str) -> bool:
-    sb = get_supabase_client()
+    try:
+        sb = get_supabase_client()
+    except HTTPException:
+        return False
+
+    try:
+        rpc_res = sb.rpc(
+            "check_and_increment_rate_limit",
+            {
+                "p_user_id": user_id,
+                "p_kind": "search",
+                "p_minute_limit": SEARCH_LIMIT_PER_DAY,
+                "p_day_limit": SEARCH_LIMIT_PER_DAY,
+            },
+        ).execute()
+    except Exception as exc:
+        if not is_missing_rpc_error(exc):
+            logger.error(
+                "Search quota check failed [%s] stage=rpc user=%s: %s",
+                classify_supabase_error(exc),
+                user_id,
+                redact_secrets(str(exc)),
+                exc_info=True,
+            )
+            return False
+    else:
+        rows = getattr(rpc_res, "data", None)
+        row = rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else None)
+        if isinstance(row, dict) and "allowed" in row:
+            return bool(row.get("allowed"))
+        return False
+
     now = datetime.now(timezone.utc)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    search_window_fallback = day_start.replace(microsecond=1)
 
-    use_kind = True
     try:
         rows = (
             sb.table("rate_limits")
-            .select("*")
+            .select("id,user_id,kind,window_start,count")
             .eq("user_id", user_id)
             .eq("kind", "search")
             .gte("window_start", day_start.isoformat())
@@ -285,29 +373,31 @@ def try_consume_search_quota(user_id: str) -> bool:
             or []
         )
     except Exception as exc:
-        if _is_missing_table_error(exc, "rate_limits"):
-            return True
-        if _is_missing_kind_column(exc):
-            use_kind = False
-            rows = (
-                sb.table("rate_limits")
-                .select("*")
-                .eq("user_id", user_id)
-                .eq("window_start", search_window_fallback.isoformat())
-                .execute()
-                .data
-                or []
-            )
-        else:
-            return False
+        logger.error(
+            "Search quota check failed [%s] stage=select user=%s: %s",
+            classify_supabase_error(exc),
+            user_id,
+            redact_secrets(str(exc)),
+            exc_info=True,
+        )
+        return False
 
     existing = rows[0] if rows else None
     current_count = int(existing.get("count") or 0) if existing else 0
     if current_count >= SEARCH_LIMIT_PER_DAY:
         return False
 
-    target_ws = day_start.isoformat() if use_kind else search_window_fallback.isoformat()
-    _increment_rate_row(sb, user_id, target_ws, "search", existing, use_kind)
+    try:
+        _increment_rate_row(sb, user_id, day_start.isoformat(), "search", existing, True)
+    except Exception as exc:
+        logger.error(
+            "Search quota check failed [%s] stage=write user=%s: %s",
+            classify_supabase_error(exc),
+            user_id,
+            redact_secrets(str(exc)),
+            exc_info=True,
+        )
+        return False
     return True
 
 
@@ -573,7 +663,42 @@ async def serve_app_js():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
+    def _check():
+        sb = get_supabase_client()
+        try:
+            sb.table("rate_limits").select("id,user_id,kind,window_start,count").limit(1).execute()
+            return True, "ok", "ok", None
+        except Exception as exc:
+            reason = classify_supabase_error(exc)
+            logger.error(
+                "Health check failed [%s]: %s",
+                reason,
+                redact_secrets(str(exc)),
+                exc_info=True,
+            )
+            supabase_state = "error"
+            if reason in ("table_missing", "wrong_column", "auth_error"):
+                try:
+                    sb.table("chats").select("id").limit(1).execute()
+                    supabase_state = "ok"
+                except Exception:
+                    supabase_state = "error"
+            return False, supabase_state, reason, None
+
+    try:
+        healthy, sb_state, rl_state, _ = await asyncio.to_thread(_check)
+    except HTTPException:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "supabase": "error", "rate_limits": "missing_env_var"},
+        )
+
+    if healthy:
+        return {"status": "ok", "supabase": sb_state, "rate_limits": rl_state}
+    return JSONResponse(
+        status_code=503,
+        content={"status": "error", "supabase": sb_state, "rate_limits": rl_state},
+    )
 
 
 @app.get("/api/auth-config")
