@@ -1,0 +1,8 @@
+fastapi==0.165.2
+uvicorn==0.55.0
+python-dotenv==1.2.4
+google-genai==3.7.0
+groq==1.7.0
+edge-tts==7.4.2
+python-multipart==0.0.34
+supabase==2.34.1

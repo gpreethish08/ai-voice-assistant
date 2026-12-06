@@ -1,0 +1,13 @@
+.env
+.env.local
+chat.db
+*.db
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+node_modules/
+.vercel
+*.log
+.DS_Store

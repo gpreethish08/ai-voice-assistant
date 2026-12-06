@@ -1,0 +1,899 @@
+import asyncio
+import base64
+import functools
+import io
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+import edge_tts
+from dotenv import load_dotenv
+from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from google import genai
+from google.genai import types
+from groq import Groq
+from pydantic import BaseModel, Field
+from supabase import Client, create_client
+
+from study_config import (
+    ALLOWED_SVG_TAGS,
+    ENGLISH_VOICE,
+    FLASH_MODEL_CANDIDATES,
+    HARD_CURRENT_RE,
+    IMAGE_MODEL_CANDIDATES,
+    MAX_AUDIO_UPLOAD_BYTES,
+    MIME_TO_EXT,
+    RATE_LIMIT_PER_DAY,
+    RATE_LIMIT_PER_MINUTE,
+    SEARCH_LIMIT_PER_DAY,
+    SEARCH_TRIGGER_RE,
+    STUDY_CONCEPT_RE,
+    SVG_NS,
+    SYSTEM_PROMPT,
+    TAMIL_VOICES,
+    TANGLISH_HINTS,
+    XLINK_NS,
+    _increment_rate_row,
+    _is_missing_kind_column,
+    _is_missing_table_error,
+    _parse_iso_utc,
+    clean_spoken_text,
+    format_supabase_error,
+    guess_audio_filename,
+    looks_tanglish,
+    make_chat_title,
+    next_turn_timestamps,
+    parse_chat_json,
+    redact_secrets,
+    sanitize_svg,
+    should_use_search,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+PUBLIC_DIR = BASE_DIR / "public"
+
+for env_file in (BASE_DIR / ".env.local", BASE_DIR / ".env"):
+    if env_file.is_file():
+        load_dotenv(dotenv_path=env_file)
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+SUPABASE_PUBLISHABLE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+GEMINI_SEARCH_MODEL = os.getenv("GEMINI_SEARCH_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+SERVER_PORT = int(os.getenv("PORT", "8000"))
+
+
+def get_allowed_origins() -> list[str]:
+    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if raw:
+        origins = [
+            o.strip().rstrip("/")
+            for o in raw.split(",")
+            if o.strip() and o.strip() != "*"
+        ]
+        if origins:
+            return origins
+    origins = [
+        f"http://127.0.0.1:{SERVER_PORT}",
+        f"http://localhost:{SERVER_PORT}",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ]
+    vercel_url = os.getenv("VERCEL_URL", "").strip()
+    if vercel_url:
+        origins.append(f"https://{vercel_url}")
+    return origins
+
+
+app = FastAPI(title="Study Buddy")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_allowed_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+class AuthenticatedUser(BaseModel):
+    user_id: str
+    email: str | None = None
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class ChatRequest(BaseModel):
+    chat_id: str | None = None
+    input_mode: Literal["voice", "text"] = "text"
+    use_search: bool = True
+    messages: list[ChatMessage] = Field(min_length=1)
+
+
+class CreateChatRequest(BaseModel):
+    title: str | None = None
+
+
+class ChatResponseSchema(BaseModel):
+    lang: Literal["tanglish", "english"]
+    answer: str
+    speech: str
+    diagram_svg: str | None = None
+    image_prompt: str | None = None
+
+
+class SpeakRequest(BaseModel):
+    text: str
+    lang: Literal["tanglish", "english"] = "tanglish"
+    ta_voice: Literal["pallavi", "valluvar"] = "pallavi"
+
+
+def get_gemini_client(timeout_ms: int = 25000) -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip() or GEMINI_API_KEY
+    if not api_key:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is missing")
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
+
+
+def get_groq_client() -> Groq:
+    api_key = os.getenv("GROQ_API_KEY", "").strip() or GROQ_API_KEY
+    if not api_key:
+        raise HTTPException(status_code=500, detail="GROQ_API_KEY is missing")
+    return Groq(api_key=api_key)
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_supabase_client(url: str, key: str) -> Client:
+    return create_client(url, key)
+
+
+def get_supabase_client() -> Client:
+    url = os.getenv("SUPABASE_URL", "").strip() or SUPABASE_URL
+    key = os.getenv("SUPABASE_KEY", "").strip() or SUPABASE_KEY
+    if not url or not key:
+        raise HTTPException(
+            status_code=500,
+            detail="SUPABASE_URL and SUPABASE_KEY must be configured",
+        )
+    return _cached_supabase_client(url, key)
+
+
+def verify_supabase_token(token: str) -> AuthenticatedUser:
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required. Please log in.")
+    sb = get_supabase_client()
+    try:
+        resp = sb.auth.get_user(token)
+        user = getattr(resp, "user", None)
+        user_id = str(getattr(user, "id", "") or "").strip()
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Invalid or expired session. Please log in again.")
+        email = getattr(user, "email", None)
+        return AuthenticatedUser(user_id=user_id, email=email)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired session. Please log in again.",
+        ) from exc
+
+
+async def require_user(authorization: str | None = Header(default=None)) -> AuthenticatedUser:
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Please log in to continue.")
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(status_code=401, detail="Invalid authorization header.")
+    token = parts[1].strip()
+    return await asyncio.to_thread(verify_supabase_token, token)
+
+
+def check_rate_limit(user_id: str) -> None:
+    sb = get_supabase_client()
+    now = datetime.now(timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    minute_start = now.replace(second=0, microsecond=0)
+
+    use_kind = True
+    try:
+        rows = (
+            sb.table("rate_limits")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("kind", "api")
+            .gte("window_start", day_start.isoformat())
+            .execute()
+            .data
+            or []
+        )
+    except Exception as exc:
+        if _is_missing_table_error(exc, "rate_limits"):
+            return
+        if _is_missing_kind_column(exc):
+            use_kind = False
+            rows = (
+                sb.table("rate_limits")
+                .select("*")
+                .eq("user_id", user_id)
+                .gte("window_start", day_start.isoformat())
+                .execute()
+                .data
+                or []
+            )
+        else:
+            raise HTTPException(status_code=502, detail="Could not verify rate limit.") from exc
+
+    api_rows = []
+    for r in rows:
+        ws = _parse_iso_utc(str(r.get("window_start")))
+        if not use_kind and ws.microsecond == 1:
+            continue
+        api_rows.append((ws, r))
+
+    day_count = sum(int(r.get("count") or 0) for _, r in api_rows)
+    if day_count >= RATE_LIMIT_PER_DAY:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily limit reached ({RATE_LIMIT_PER_DAY} requests per day). Please come back tomorrow.",
+        )
+
+    minute_row = next((r for ws, r in api_rows if ws == minute_start), None)
+    minute_count = int(minute_row.get("count") or 0) if minute_row else 0
+    if minute_count >= RATE_LIMIT_PER_MINUTE:
+        raise HTTPException(
+            status_code=429,
+            detail=f"You are going too fast ({RATE_LIMIT_PER_MINUTE} requests per minute). Please wait a moment and try again.",
+        )
+
+    _increment_rate_row(sb, user_id, minute_start.isoformat(), "api", minute_row, use_kind)
+
+
+async def require_rate_limited_user(
+    user: AuthenticatedUser = Depends(require_user),
+) -> AuthenticatedUser:
+    await asyncio.to_thread(check_rate_limit, user.user_id)
+    return user
+
+
+def try_consume_search_quota(user_id: str) -> bool:
+    sb = get_supabase_client()
+    now = datetime.now(timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    search_window_fallback = day_start.replace(microsecond=1)
+
+    use_kind = True
+    try:
+        rows = (
+            sb.table("rate_limits")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("kind", "search")
+            .gte("window_start", day_start.isoformat())
+            .execute()
+            .data
+            or []
+        )
+    except Exception as exc:
+        if _is_missing_table_error(exc, "rate_limits"):
+            return True
+        if _is_missing_kind_column(exc):
+            use_kind = False
+            rows = (
+                sb.table("rate_limits")
+                .select("*")
+                .eq("user_id", user_id)
+                .eq("window_start", search_window_fallback.isoformat())
+                .execute()
+                .data
+                or []
+            )
+        else:
+            return False
+
+    existing = rows[0] if rows else None
+    current_count = int(existing.get("count") or 0) if existing else 0
+    if current_count >= SEARCH_LIMIT_PER_DAY:
+        return False
+
+    target_ws = day_start.isoformat() if use_kind else search_window_fallback.isoformat()
+    _increment_rate_row(sb, user_id, target_ws, "search", existing, use_kind)
+    return True
+
+
+def persist_chat_turn(
+    user_id: str,
+    chat_id: str | None,
+    user_text: str,
+    answer: str,
+    lang: str,
+    diagram_svg: str | None = None,
+    image_url: str | None = None,
+) -> tuple[str, str]:
+    sb = get_supabase_client()
+    derived_title = make_chat_title(user_text)
+    active_title = derived_title
+
+    if chat_id:
+        existing = (
+            sb.table("chats")
+            .select("id,title,user_id")
+            .eq("id", chat_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if not existing.data:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+        current_title = (existing.data[0].get("title") or "").strip()
+        if not current_title or current_title.lower() == "new chat":
+            (
+                sb.table("chats")
+                .update({"title": derived_title})
+                .eq("id", chat_id)
+                .eq("user_id", user_id)
+                .execute()
+            )
+            active_title = derived_title
+        else:
+            active_title = current_title
+    else:
+        created = sb.table("chats").insert({"title": derived_title, "user_id": user_id}).execute()
+        if not created.data:
+            raise RuntimeError("Failed to create chat record in Supabase.")
+        chat_id = created.data[0]["id"]
+        active_title = created.data[0].get("title") or derived_title
+
+    t_user, t_ai = next_turn_timestamps()
+
+    rows_full = [
+        {
+            "chat_id": chat_id,
+            "role": "user",
+            "content": user_text,
+            "lang": lang,
+            "diagram_svg": None,
+            "image_url": None,
+            "created_at": t_user,
+        },
+        {
+            "chat_id": chat_id,
+            "role": "assistant",
+            "content": answer,
+            "lang": lang,
+            "diagram_svg": diagram_svg,
+            "image_url": image_url,
+            "created_at": t_ai,
+        },
+    ]
+    try:
+        sb.table("messages").insert(rows_full).execute()
+    except Exception as exc:
+        msg = str(exc).lower()
+        if any(k in msg for k in ("42703", "pgrst204", "diagram_svg", "image_url")):
+            rows_basic = [
+                {
+                    "chat_id": chat_id,
+                    "role": "user",
+                    "content": user_text,
+                    "lang": lang,
+                    "created_at": t_user,
+                },
+                {
+                    "chat_id": chat_id,
+                    "role": "assistant",
+                    "content": answer,
+                    "lang": lang,
+                    "created_at": t_ai,
+                },
+            ]
+            sb.table("messages").insert(rows_basic).execute()
+        else:
+            raise
+    return chat_id, active_title
+
+
+def _build_gemini_contents(messages: list[ChatMessage]) -> list[types.Content]:
+    contents: list[types.Content] = []
+    for msg in messages:
+        text = msg.content.strip()
+        if not text:
+            continue
+        role = "user" if msg.role == "user" else "model"
+        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=text)]))
+    if not contents or contents[-1].role != "user":
+        raise HTTPException(status_code=400, detail="Latest message must be from the user.")
+    return contents
+
+
+def _get_flash_candidates() -> list[tuple[str, dict | None]]:
+    primary = os.getenv("GEMINI_MODEL", "").strip() or GEMINI_MODEL
+    candidates: list[tuple[str, dict | None]] = [(primary, None)]
+    for model_name, tc in FLASH_MODEL_CANDIDATES:
+        if model_name != primary:
+            candidates.append((model_name, tc))
+    return candidates
+
+
+def call_gemini_chat(messages: list[ChatMessage]) -> dict:
+    client = get_gemini_client(timeout_ms=25000)
+    contents = _build_gemini_contents(messages)
+    latest_user_text = messages[-1].content.strip()
+    last_error: Exception | None = None
+    for model_name, thinking_kwargs in _get_flash_candidates():
+        try:
+            cfg_kwargs: dict = {
+                "system_instruction": SYSTEM_PROMPT,
+                "response_mime_type": "application/json",
+                "response_schema": ChatResponseSchema,
+                "temperature": 0.6,
+            }
+            if thinking_kwargs:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(**thinking_kwargs)
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+            raw = response.text or ""
+            if raw.strip():
+                return parse_chat_json(raw, latest_user_text)
+        except Exception as exc:
+            last_error = exc
+            err_str = str(exc).lower()
+            if any(k in err_str for k in ("404", "not found", "not supported", "503", "504", "unavailable", "deadline", "timeout", "429")):
+                continue
+            raise
+
+    raise RuntimeError(f"Gemini request failed: {redact_secrets(str(last_error))}")
+
+
+def _extract_grounding_sources(response) -> list[dict[str, str]]:
+    sources: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for cand in getattr(response, "candidates", None) or []:
+        gm = getattr(cand, "grounding_metadata", None)
+        for chunk in getattr(gm, "grounding_chunks", None) or []:
+            web = getattr(chunk, "web", None)
+            uri = str(getattr(web, "uri", "") or "").strip() if web else ""
+            if not (uri.startswith("https://") or uri.startswith("http://")) or uri in seen:
+                continue
+            seen.add(uri)
+            title = str(getattr(web, "title", "") or "").strip() or uri
+            sources.append({"title": title, "url": uri})
+            if len(sources) >= 5:
+                return sources
+    return sources
+
+
+def call_gemini_with_search(messages: list[ChatMessage]) -> tuple[dict, list[dict[str, str]]]:
+    client = get_gemini_client(timeout_ms=25000)
+    contents = _build_gemini_contents(messages)
+    latest_user_text = messages[-1].content.strip()
+    search_model = os.getenv("GEMINI_SEARCH_MODEL", "").strip() or GEMINI_SEARCH_MODEL
+    response = client.models.generate_content(
+        model=search_model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.4,
+        ),
+    )
+    raw = response.text or ""
+    if not raw.strip():
+        raise RuntimeError("Empty search response")
+    reply = parse_chat_json(raw, latest_user_text)
+    sources = _extract_grounding_sources(response)
+    return reply, sources
+
+
+def generate_concept_image(prompt: str) -> tuple[str | None, str | None]:
+    client = get_gemini_client(timeout_ms=30000)
+    last_err: Exception | None = None
+
+    for model_name in IMAGE_MODEL_CANDIDATES:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
+            )
+            candidates = getattr(resp, "candidates", None) or []
+            for cand in candidates:
+                parts = getattr(getattr(cand, "content", None), "parts", None) or []
+                for part in parts:
+                    inline = getattr(part, "inline_data", None)
+                    data = getattr(inline, "data", None) if inline else None
+                    if data:
+                        mime = (getattr(inline, "mime_type", None) or "image/png").lower()
+                        b64 = base64.b64encode(data).decode("ascii")
+                        return f"data:{mime};base64,{b64}", None
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    err_str = str(last_err or "").lower()
+    if "429" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
+        return None, "Image generation free quota is full right now, so here is the text explanation."
+    return None, "Could not generate an illustration right now, continuing with the text explanation."
+
+
+@app.get("/")
+async def index():
+    index_path = PUBLIC_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="public/index.html not found")
+    return FileResponse(index_path, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/assets/{filename}")
+async def serve_local_asset(filename: str):
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", filename):
+        raise HTTPException(status_code=400, detail="Invalid asset name")
+    asset_path = PUBLIC_DIR / "assets" / filename
+    if not asset_path.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return FileResponse(asset_path)
+
+
+@app.get("/styles.css")
+async def serve_styles():
+    path = PUBLIC_DIR / "styles.css"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="styles.css not found")
+    return FileResponse(path, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/auth.js")
+async def serve_auth_js():
+    path = PUBLIC_DIR / "auth.js"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="auth.js not found")
+    return FileResponse(path, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/app.js")
+async def serve_app_js():
+    path = PUBLIC_DIR / "app.js"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="app.js not found")
+    return FileResponse(path, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/auth-config")
+async def auth_config():
+    url = os.getenv("SUPABASE_URL", "").strip() or SUPABASE_URL
+    pub_key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip() or SUPABASE_PUBLISHABLE_KEY
+    if not url or not pub_key:
+        raise HTTPException(
+            status_code=503,
+            detail="SUPABASE_PUBLISHABLE_KEY is not configured.",
+        )
+    return {
+        "supabase_url": url,
+        "supabase_publishable_key": pub_key,
+    }
+
+
+@app.get("/api/chats")
+async def list_chats(user: AuthenticatedUser = Depends(require_user)):
+    def _run():
+        sb = get_supabase_client()
+        res = (
+            sb.table("chats")
+            .select("id,title,created_at,user_id")
+            .eq("user_id", user.user_id)
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return [
+            {"id": r["id"], "title": r.get("title"), "created_at": r.get("created_at")}
+            for r in (res.data or [])
+            if r.get("user_id") == user.user_id
+        ]
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise format_supabase_error(exc, "loading chats") from exc
+
+
+@app.post("/api/chats")
+async def create_chat(
+    req: CreateChatRequest | None = Body(default=None),
+    user: AuthenticatedUser = Depends(require_user),
+):
+    title = make_chat_title(req.title) if (req and req.title and req.title.strip()) else "New chat"
+
+    def _run():
+        sb = get_supabase_client()
+        res = sb.table("chats").insert({"title": title, "user_id": user.user_id}).execute()
+        if not res.data:
+            raise RuntimeError("No row returned from Supabase.")
+        row = res.data[0]
+        return {"id": row["id"], "title": row.get("title"), "created_at": row.get("created_at")}
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise format_supabase_error(exc, "creating chat") from exc
+
+
+@app.get("/api/chats/{chat_id}/messages")
+async def get_chat_messages(
+    chat_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    def _run():
+        sb = get_supabase_client()
+        chat_row = (
+            sb.table("chats")
+            .select("id,user_id")
+            .eq("id", chat_id)
+            .eq("user_id", user.user_id)
+            .limit(1)
+            .execute()
+        )
+        if not chat_row.data or chat_row.data[0].get("user_id") != user.user_id:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+        try:
+            res = (
+                sb.table("messages")
+                .select("id,chat_id,role,content,lang,diagram_svg,image_url,created_at")
+                .eq("chat_id", chat_id)
+                .order("created_at", desc=False)
+                .execute()
+            )
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(k in msg for k in ("42703", "pgrst204", "diagram_svg", "image_url")):
+                res = (
+                    sb.table("messages")
+                    .select("id,chat_id,role,content,lang,created_at")
+                    .eq("chat_id", chat_id)
+                    .order("created_at", desc=False)
+                    .execute()
+                )
+            else:
+                raise
+        return res.data or []
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise format_supabase_error(exc, "loading messages") from exc
+
+
+@app.delete("/api/chats/{chat_id}")
+async def delete_chat(
+    chat_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+):
+    def _run():
+        sb = get_supabase_client()
+        chat_row = (
+            sb.table("chats")
+            .select("id,user_id")
+            .eq("id", chat_id)
+            .eq("user_id", user.user_id)
+            .limit(1)
+            .execute()
+        )
+        if not chat_row.data or chat_row.data[0].get("user_id") != user.user_id:
+            raise HTTPException(status_code=404, detail="Chat not found.")
+        sb.table("messages").delete().eq("chat_id", chat_id).execute()
+        sb.table("chats").delete().eq("id", chat_id).eq("user_id", user.user_id).execute()
+        return {"deleted": True, "id": chat_id}
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise format_supabase_error(exc, "deleting chat") from exc
+
+
+@app.post("/api/transcribe")
+async def transcribe(
+    file: UploadFile = File(...),
+    _user: AuthenticatedUser = Depends(require_rate_limited_user),
+):
+    audio_bytes = await file.read()
+    if not audio_bytes or len(audio_bytes) < 100:
+        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
+    if len(audio_bytes) > MAX_AUDIO_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Recording is too large. Please keep voice clips under 30 seconds.")
+
+    filename = guess_audio_filename(file.filename, file.content_type)
+    client = get_groq_client()
+
+    def _run_transcription() -> str:
+        result = client.audio.transcriptions.create(
+            file=(filename, audio_bytes),
+            model="whisper-large-v3-turbo",
+            response_format="json",
+        )
+        return (getattr(result, "text", None) or "").strip()
+
+    try:
+        text = await asyncio.to_thread(_run_transcription)
+        return {"text": text}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Speech transcription failed: {redact_secrets(str(exc))}",
+        ) from exc
+
+
+@app.post("/api/chat")
+async def chat(
+    req: ChatRequest,
+    user: AuthenticatedUser = Depends(require_rate_limited_user),
+):
+    if not req.messages or not req.messages[-1].content.strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    user_text = req.messages[-1].content.strip()
+
+    if req.chat_id:
+        def _verify_owner():
+            sb = get_supabase_client()
+            row = (
+                sb.table("chats")
+                .select("id,user_id")
+                .eq("id", req.chat_id)
+                .eq("user_id", user.user_id)
+                .limit(1)
+                .execute()
+            )
+            if not row.data or row.data[0].get("user_id") != user.user_id:
+                raise HTTPException(status_code=404, detail="Chat not found.")
+
+        try:
+            await asyncio.to_thread(_verify_owner)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise format_supabase_error(exc, "verifying chat") from exc
+
+    used_search = False
+    sources: list[dict[str, str]] = []
+    search_note: str | None = None
+    reply: dict | None = None
+
+    if req.use_search and should_use_search(user_text):
+        has_search_quota = await asyncio.to_thread(try_consume_search_quota, user.user_id)
+        if not has_search_quota:
+            search_note = f"You have reached today's web search limit ({SEARCH_LIMIT_PER_DAY}/day), so I answered without searching the web."
+        else:
+            try:
+                reply, sources = await asyncio.to_thread(call_gemini_with_search, req.messages)
+                if reply and reply.get("answer"):
+                    used_search = True
+                else:
+                    reply = None
+            except Exception:
+                reply = None
+                sources = []
+                used_search = False
+                search_note = "Web search is unavailable right now, so I answered without searching."
+
+    if reply is None:
+        try:
+            reply = await asyncio.to_thread(call_gemini_chat, req.messages)
+            if not reply["answer"]:
+                raise RuntimeError("Empty response from Gemini.")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"AI reply failed: {redact_secrets(str(exc))}",
+            ) from exc
+
+    safe_diagram_svg = sanitize_svg(reply.get("diagram_svg"))
+    image_url: str | None = None
+    image_error: str | None = None
+    if reply["image_prompt"] and not safe_diagram_svg:
+        image_url, image_error = await asyncio.to_thread(
+            generate_concept_image, reply["image_prompt"]
+        )
+
+    try:
+        chat_id, title = await asyncio.to_thread(
+            persist_chat_turn,
+            user.user_id,
+            req.chat_id,
+            user_text,
+            reply["answer"],
+            reply["lang"],
+            safe_diagram_svg,
+            image_url,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise format_supabase_error(exc, "saving messages") from exc
+
+    return {
+        "chat_id": chat_id,
+        "title": title,
+        "input_mode": req.input_mode,
+        "lang": reply["lang"],
+        "answer": reply["answer"],
+        "speech": reply["speech"],
+        "diagram_svg": safe_diagram_svg,
+        "image_url": image_url,
+        "image_error": image_error,
+        "used_search": used_search,
+        "sources": sources,
+        "search_note": search_note,
+    }
+
+
+@app.post("/api/speak")
+async def speak(
+    req: SpeakRequest,
+    _user: AuthenticatedUser = Depends(require_rate_limited_user),
+):
+    clean_text = clean_spoken_text(req.text)
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text for speech cannot be empty.")
+
+    if req.lang == "english":
+        voice = ENGLISH_VOICE
+    else:
+        voice = TAMIL_VOICES.get(req.ta_voice, TAMIL_VOICES["pallavi"])
+
+    buf = io.BytesIO()
+    try:
+        communicate = edge_tts.Communicate(clean_text, voice)
+        async for chunk in communicate.stream():
+            if chunk.get("type") == "audio":
+                buf.write(chunk["data"])
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Voice generation failed: {redact_secrets(str(exc))}",
+        ) from exc
+
+    audio_data = buf.getvalue()
+    if not audio_data:
+        raise HTTPException(status_code=502, detail="Voice generator returned no audio.")
+
+    return Response(
+        content=audio_data,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", str(SERVER_PORT)))
+    uvicorn.run(app, host="127.0.0.1", port=port)

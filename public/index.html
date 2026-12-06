@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Study Buddy</title>
+<link rel="icon" type="image/png" href="/assets/icon.png">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="bg"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div></div>
+
+<section class="screen" id="hero">
+  <div class="orb fade"><div class="core"></div><div class="ring"></div></div>
+  <h1 class="fade" style="animation-delay:.15s">Study Buddy</h1>
+  <div class="pills fade" style="animation-delay:.3s">
+    <span class="pill">🎤 Voice</span>
+    <span class="pill">🗣️ Tanglish</span>
+    <span class="pill">🇬🇧 English</span>
+    <span class="pill">🎓 ECE doubts</span>
+  </div>
+  <button class="go fade" style="animation-delay:.45s" id="start">Start Talking</button>
+</section>
+
+<section class="screen" id="authScreen">
+  <div class="auth-card">
+    <div class="orb mini"><div class="core"></div></div>
+    <h2 class="auth-title" id="authTitle">Log in to Study Buddy</h2>
+    <p class="auth-sub" id="authSub">Sign in to keep your study chats private and synced</p>
+    <div class="auth-tabs" id="authTabs">
+      <button class="auth-tab active" id="tabLogin" type="button">Log in</button>
+      <button class="auth-tab" id="tabSignup" type="button">Sign up</button>
+    </div>
+    <div class="auth-msg" id="authMsg"></div>
+    <form class="auth-form" id="authForm">
+      <label id="emailLabel">Email
+        <input id="authEmail" type="email" placeholder="you@example.com" required autocomplete="email">
+      </label>
+      <label id="pwLabel"><span id="pwLabelText">Password</span>
+        <input id="authPassword" type="password" minlength="6" required autocomplete="current-password">
+      </label>
+      <div class="auth-row" id="forgotRow">
+        <button class="auth-link" id="forgotBtn" type="button">Forgot password?</button>
+      </div>
+      <button class="auth-submit" id="authSubmit" type="submit">Log in</button>
+    </form>
+    <button class="auth-back" id="authBack" type="button">← Back</button>
+    <p class="privacy-note">Chats are saved to show your history. Please do not share passwords or personal details.</p>
+  </div>
+</section>
+
+<section class="screen" id="appShell">
+  <div class="sb-backdrop" id="sbBackdrop"></div>
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-head">
+      <span class="sb-title">History</span>
+      <button class="sb-close" id="sbClose" type="button" title="Close sidebar">✕</button>
+    </div>
+    <div class="sb-user" id="sbUser">Signed in</div>
+    <button class="new-chat-btn" id="newChatBtn" type="button">＋ New chat</button>
+    <div class="chat-list" id="chatList"></div>
+  </aside>
+
+  <main id="app">
+    <div class="app-inner">
+      <div class="top">
+        <div class="top-left">
+          <button class="ctrl-btn" id="sbToggle" type="button" title="Toggle chats">☰ Chats</button>
+          <span class="brand">🎓 Study Buddy</span>
+        </div>
+        <div class="controls">
+          <span class="badge" id="lang">Language: auto</span>
+          <select class="voice-sel" id="taVoice" title="Tamil voice">
+            <option value="pallavi">🎙 Pallavi</option>
+            <option value="valluvar">🎙 Valluvar</option>
+          </select>
+          <button class="ctrl-btn" id="vt" type="button" title="Toggle voice">🔊 ON</button>
+          <button class="ctrl-btn" id="searchToggle" type="button" title="Toggle web search">🌐 Search ON</button>
+          <button class="ctrl-btn" id="stopBtn" type="button" title="Stop speaking">⏹ Stop speaking</button>
+          <button class="ctrl-btn" id="clearBtn" type="button" title="Delete current chat">🗑 Clear chat</button>
+          <div class="user-bar auth-only" id="userBar">
+            <span class="user-email" id="topEmail" title=""></span>
+            <button class="ctrl-btn logout-btn" id="logoutBtn" type="button" title="Log out">Log out</button>
+          </div>
+          <div class="profile-wrap auth-only" id="profileWrap">
+            <button class="ctrl-btn" id="profileBtn" type="button" title="Account" aria-expanded="false">👤</button>
+            <div class="profile-menu" id="profileMenu">
+              <div class="profile-menu-email" id="menuEmail" title=""></div>
+              <button class="ctrl-btn logout-btn" id="menuLogoutBtn" type="button">Log out</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="orb-area">
+        <div class="orb big"><div class="core"></div><div class="ring"></div><div class="ring r2"></div></div>
+        <div class="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <div id="state">Ready</div>
+      </div>
+
+      <div id="chat"></div>
+      <div class="err" id="err" role="alert"><span id="errText"></span><span>✕</span></div>
+      <div class="bar">
+        <input id="inp" placeholder="Type or press the mic..." autocomplete="off">
+        <button class="rb" id="mic" type="button" title="Record voice">🎤</button>
+        <button class="rb" id="send" type="button" title="Send message">➤</button>
+      </div>
+      <p class="privacy-note">Chats are saved to show your history. Please do not share passwords or personal details.</p>
+    </div>
+  </main>
+</section>
+
+<audio id="player" preload="none"></audio>
+
+<script src="/auth.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
