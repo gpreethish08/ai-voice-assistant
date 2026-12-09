@@ -312,6 +312,9 @@ async function enterAppAfterLogin() {
     window.history.pushState({ screen: "chat" }, "", "#chat");
   }
   await loadInitialChats();
+  if (typeof window.__flushQueuedDesktopScreenshot === "function") {
+    await window.__flushQueuedDesktopScreenshot();
+  }
 }
 
 authForm.onsubmit = async (e) => {

@@ -936,6 +936,49 @@ async function preparePendingImageFile(fileOrBlob, label = "Image") {
   }
 }
 
+async function desktopCaptureToBlob(captured) {
+  if (!captured) return null;
+  if (captured instanceof Blob) return captured;
+  if (typeof captured === "string") {
+    const dataUri = captured.startsWith("data:") ? captured : `data:image/png;base64,${captured}`;
+    return (await fetch(dataUri)).blob();
+  }
+  if (captured instanceof Uint8Array || captured instanceof ArrayBuffer) {
+    return new Blob([captured], { type: "image/png" });
+  }
+  if (typeof captured === "object") {
+    if (captured.dataUrl || captured.data_url) {
+      return (await fetch(captured.dataUrl || captured.data_url)).blob();
+    }
+    if (captured.base64) {
+      const mime = captured.mimeType || captured.mime || "image/png";
+      return (await fetch(`data:${mime};base64,${captured.base64}`)).blob();
+    }
+    if (captured.bytes) {
+      return new Blob([captured.bytes], { type: captured.mimeType || "image/png" });
+    }
+  }
+  return null;
+}
+
+let queuedDesktopScreenshot = null;
+
+async function attachDesktopScreenshotData(captured) {
+  const blob = await desktopCaptureToBlob(captured);
+  if (!blob) {
+    showError("Desktop screenshot returned an empty image.");
+    return;
+  }
+  await preparePendingImageFile(blob, "Desktop screenshot");
+}
+
+window.__flushQueuedDesktopScreenshot = async () => {
+  if (!queuedDesktopScreenshot) return;
+  const payload = queuedDesktopScreenshot;
+  queuedDesktopScreenshot = null;
+  await attachDesktopScreenshotData(payload);
+};
+
 async function captureDesktopOrBrowserScreen() {
   if (isBusy || isRecording) return;
   clearError();
@@ -944,29 +987,7 @@ async function captureDesktopOrBrowserScreen() {
     try {
       const captured = await window.studyBuddyDesktop.captureScreen();
       if (!captured) return;
-      let blob = null;
-      if (captured instanceof Blob) {
-        blob = captured;
-      } else if (typeof captured === "string") {
-        const dataUri = captured.startsWith("data:") ? captured : `data:image/png;base64,${captured}`;
-        blob = await (await fetch(dataUri)).blob();
-      } else if (captured instanceof Uint8Array || captured instanceof ArrayBuffer) {
-        blob = new Blob([captured], { type: "image/png" });
-      } else if (typeof captured === "object") {
-        if (captured.dataUrl || captured.data_url) {
-          blob = await (await fetch(captured.dataUrl || captured.data_url)).blob();
-        } else if (captured.base64) {
-          const mime = captured.mimeType || captured.mime || "image/png";
-          blob = await (await fetch(`data:${mime};base64,${captured.base64}`)).blob();
-        } else if (captured.bytes) {
-          blob = new Blob([captured.bytes], { type: captured.mimeType || "image/png" });
-        }
-      }
-      if (!blob) {
-        showError("Desktop screenshot returned an empty image.");
-        return;
-      }
-      await preparePendingImageFile(blob, "Desktop screenshot");
+      await attachDesktopScreenshotData(captured);
     } catch (err) {
       showError("Could not capture desktop screenshot.");
     }
@@ -1322,6 +1343,27 @@ if (uploadImgBtn && imgInput) {
 
 if (shotBtn) {
   shotBtn.onclick = () => captureDesktopOrBrowserScreen();
+}
+
+if (window.studyBuddyDesktop && typeof window.studyBuddyDesktop.onScreenshotCaptured === "function") {
+  window.studyBuddyDesktop.onScreenshotCaptured(async (dataUrl) => {
+    if (!dataUrl) return;
+    if (B.classList.contains("run")) {
+      await attachDesktopScreenshotData(dataUrl);
+      return;
+    }
+    queuedDesktopScreenshot = dataUrl;
+    authSession = authSession || loadSavedSession();
+    const hasValid = authSession && (await refreshSessionIfNeeded(false));
+    if (hasValid) {
+      await enterAppAfterLogin();
+    } else {
+      showAuthScreen("Log in to attach your screenshot.");
+      if (window.location.hash !== "#login") {
+        window.history.pushState({ screen: "auth" }, "", "#login");
+      }
+    }
+  });
 }
 
 if (clearImgBtn) {
