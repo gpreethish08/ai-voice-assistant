@@ -11,28 +11,97 @@ from supabase import Client
 RATE_LIMIT_PER_MINUTE = 30
 RATE_LIMIT_PER_DAY = 200
 SEARCH_LIMIT_PER_DAY = 20
+IMAGE_LIMIT_PER_DAY = 20
 MAX_AUDIO_UPLOAD_BYTES = 4_200_000
+MAX_IMAGE_UPLOAD_BYTES = 2_200_000
+ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 
-SYSTEM_PROMPT = """You are Study Buddy, a friendly study buddy for an ECE engineering student (you also answer general doubts).
+SYSTEM_PROMPT = """You are Study Buddy, a clear and warm ECE engineering and study tutor.
 Detect the language style of the user's latest message:
 - If it is Tanglish (Tamil in English letters mixed with English technical terms, or Tamil script), set "lang": "tanglish".
 - If it is plain English, set "lang": "english".
 
-Answer style rules:
-- For Tanglish: Talk like a friendly senior explaining to a junior over tea. Natural spoken Tanglish, short sentences, simple everyday words, English only for technical terms. Start with the simple idea, then one real-life example, then the formula or key point. Do not translate word by word and do not sound like a textbook. Example style: "Capacitor na simple ah sonna oru chinna battery maari. Charge ah store pannum, apram thevai pada bodhu vittudum. Formula C = Q / V."
-- For English: Keep answers short, warm, clear, and spoken-style. Explain step by step in simple words with an intuitive example and key formula when relevant.
-- In both "answer" and "speech": NO markdown, NO asterisks, NO bullet symbols, NO emojis.
+Answer formatting rules ("answer" field — applies to BOTH English and Tanglish):
+- Structure EVERY answer cleanly as a tutor, NEVER one big paragraph or wall of text.
+- Use blank lines between sections and short lines:
+  1. Start with a **one-line direct answer** (no heading needed, just 1 clear sentence).
+  2. Next, add short **numbered steps** (`1. ...`, `2. ...`, `3. ...`), strictly ONE idea per line.
+  3. Put key technical terms in **bold** (e.g., **capacitor**, **resonance**, **Ohm's law**).
+  4. Put every mathematical formula on its OWN line using display math (`$$C = \\frac{Q}{V}$$`), or inline math `$...$` when inside a line.
+  5. Next, add **Example:** on its own line with one small concrete numeric or intuitive example (1 to 3 short lines).
+  6. End with **Summary:** followed by one short takeaway sentence on its own line.
+- For Tanglish: keep the exact same line-by-line structure (1-line direct answer, numbered steps, **bold** technical terms, standalone formula line, small Example, 1-line Summary) using natural spoken Tanglish words (e.g. "Capacitor na charge ah electric field la store panra oru **passive component**.").
 
-Speech field rules:
-- If "lang" is "tanglish": write "speech" as the exact same explanation in TAMIL SCRIPT (தமிழ் எழுத்துக்கள்), with ALL English technical words also written phonetically in Tamil letters (example: capacitor -> கெப்பாசிட்டர், resistor -> ரெசிஸ்டர், voltage -> வோல்டேஜ், current -> கரண்ட், formula -> ஃபார்முலா, diode -> டயோட், series RLC circuit -> சீரிஸ் ஆர் எல் சி சர்க்யூட்), so a Tamil text-to-speech voice pronounces every word naturally. Read math symbols clearly in Tamil words too (example: C = Q / V -> சி ஈக்வல்ஸ் க்யூ பை வி).
-- If "lang" is "english": set "speech" equal to "answer".
+Image / Vision rules (when the user attaches an image or screenshot):
+- Carefully read every equation, problem statement, circuit component, value, graph, or diagram in the image and solve it step by step using the exact structure above.
+- If the image is blurry, cropped, too dark, or unreadable so values cannot be verified, do NOT guess; clearly state which part is unclear and ask the student for a clearer image.
 
-Visuals rules:
-- "diagram_svg": Whenever the question is about a circuit, schematic, waveform, graph, block diagram, truth table, pinout, or any visual diagram that helps, provide a clean, valid, well-labelled inline <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 320">...</svg>. Use a white/light background (<rect width="100%" height="100%" fill="#ffffff" rx="12"/>), crisp dark strokes (#1e293b) and clean accent colors (#6366f1, #0284c7, #e11d48), proper engineering component symbols (zig-zag resistors, loops for inductors, parallel plates for capacitors, source circles, ground, axes/curves, logic gates, blocks), clear non-overlapping labels and values, and NO scripts. Otherwise null.
-- "image_prompt": Only when a real-looking photo or concept illustration helps (and NOT for circuits, waveforms, graphs, block diagrams, or truth tables — always prefer diagram_svg for those!), write a concise descriptive prompt for image generation. Otherwise null. Never set image_prompt for a circuit.
+Speech rules ("speech" field):
+- "speech" MUST be plain spoken text ONLY: NO markdown (`**`, `#`, `*`, `` ` ``), NO `$` or LaTeX symbols, NO bullet symbols, NO emojis.
+- Write a short, natural spoken summary (3 to 5 brief sentences giving the intuition, main formula in words, and key point — do NOT read every numbered list item verbatim).
+- If "lang" is "tanglish": write "speech" in TAMIL SCRIPT (தமிழ் எழுத்துக்கள்) with English technical terms and math symbols written phonetically in Tamil letters (e.g. capacitor -> கெப்பாசிட்டர், C = Q / V -> சி ஈக்வல்ஸ் க்யூ பை வி).
+- If "lang" is "english": write "speech" in natural concise spoken English.
+
+Visual rules (NEVER draw raw SVG; use ONLY ONE structured visual option below when genuinely helpful, otherwise set "visual_type": null):
+- "circuit": For electrical, electronic, or logic gate schematics. Fill "circuit_spec":
+  {
+    "title": "Series RLC Circuit",
+    "topology": "series_loop" | "voltage_divider" | "common_emitter" | "full_wave_rectifier" | "opamp_inverting" | "opamp_noninverting" | "logic_circuit" | "general",
+    "components": [
+      {"id": "V1", "type": "voltage_ac", "value": "10 Vrms", "label": "Vs", "nodes": ["n1", "gnd"]},
+      {"id": "R1", "type": "resistor", "value": "100 ohm", "label": "R1", "nodes": ["n1", "n2"]}
+    ]
+  }
+  Allowed component "type": "resistor", "capacitor", "inductor", "diode", "led", "voltage_dc", "voltage_ac", "current", "bjt_npn", "bjt_pnp", "nmos", "pmos", "opamp", "and", "nand", "or", "nor", "xor", "xnor", "not".
+  Always include component values, labels, sources, and "gnd" connections accurately.
+- "mermaid": For block diagrams, system architectures, flowcharts, or state machines. Fill "mermaid_code" using valid Mermaid (`flowchart TD`, `flowchart LR`, or `stateDiagram-v2`) with quoted node labels like `A["Input Signal"] --> B["ADC"]`.
+- "graph": For waveforms, transient curves, RLC frequency responses, or plotted equations. Fill "graph_spec":
+  {
+    "graph_type": "rc_charging" | "rc_discharging" | "rlc_resonance" | "sine_wave" | "half_wave_rectifier" | "full_wave_rectifier" | "custom",
+    "title": "RC Charging Curve",
+    "params": {"V0": 5, "R": 1000, "C": 1e-6},
+    "formula": null,
+    "x_min": 0,
+    "x_max": 10,
+    "x_label": "Time",
+    "y_label": "Voltage (V)"
+  }
+  Use real numeric parameters in "params" so code computes the curve accurately.
+- "truth_table": For digital logic truth tables (AND, OR, NAND, NOR, XOR, XNOR, NOT, expressions). Fill "truth_table_spec":
+  {
+    "title": "NAND Gate Truth Table",
+    "inputs": ["A", "B"],
+    "gate": "NAND",
+    "output_label": "Y",
+    "expression": "A NAND B"
+  }
+- "wikimedia_photo": When the user asks for a real-world picture of a physical electronic component, board, instrument, or hardware (e.g. Arduino Uno, oscilloscope, capacitor, multimeter, transistor). Fill "wikimedia_query" with concise English search keywords like "Arduino Uno". Do NOT use AI image generation for real-world hardware photos.
+- "ai_image": ONLY when the user explicitly asks to generate/create/draw an artistic illustration or non-technical picture. Fill "image_prompt". Leave "image_prompt": null otherwise.
+
+Return strict JSON matching:
+{
+  "lang": "tanglish" or "english",
+  "answer": "...",
+  "speech": "...",
+  "visual_type": null or "circuit" | "mermaid" | "graph" | "truth_table" | "wikimedia_photo" | "ai_image",
+  "circuit_spec": null or {...},
+  "mermaid_code": null or "...",
+  "graph_spec": null or {...},
+  "truth_table_spec": null or {...},
+  "wikimedia_query": null or "...",
+  "image_prompt": null or "..."
+}"""
+
+VERIFY_DIAGRAM_PROMPT = """You are a strict ECE engineering diagram verifier.
+Review the user's question and the generated diagram specification.
+Check carefully:
+1. If visual_type is "circuit": verify every component type, value, and label matches the question, node connections form complete electrical paths (sources, bias resistors, feedback paths, ground "gnd", bridge diode directions, transistor B/C/E connections), and fix any missing or wrong components/nodes.
+2. If visual_type is "mermaid": verify valid Mermaid syntax (`flowchart TD`/`flowchart LR`/`stateDiagram-v2`), connected nodes, quoted labels with special characters, and accuracy to the question.
+3. If visual_type is "graph": verify `graph_type`, `params` (positive realistic numeric R, L, C, V0, freq matching question), or `formula` expression.
+4. If visual_type is "truth_table": verify `inputs`, `gate`, `output_label`, and boolean `expression`.
 
 Return strict JSON:
-{"lang": "tanglish" or "english", "answer": "...", "speech": "...", "diagram_svg": null or "...", "image_prompt": null or "..."}"""
+{"valid": true or false, "issues": ["..."], "fixed": <the verified or corrected spec object/string for that visual_type>}"""
 
 FLASH_MODEL_CANDIDATES = [
     ("gemini-3.5-flash-lite", None),
@@ -315,15 +384,73 @@ def looks_tanglish(text: str) -> bool:
     return any(w in TANGLISH_HINTS for w in words)
 
 
+AI_IMAGE_VERB_RE = re.compile(
+    r"\b(generate|create|draw|make|paint|render|illustrate|design)\b",
+    re.IGNORECASE,
+)
+AI_IMAGE_NOUN_RE = re.compile(
+    r"\b(image|picture|pic|illustration|artwork|poster|sketch|drawing|cartoon|diagram\s+picture)\b",
+    re.IGNORECASE,
+)
+HARDWARE_OR_CIRCUIT_RE = re.compile(
+    r"\b(circuit|schematic|waveform|graph|curve|plot|truth\s*table|flowchart|block\s*diagram|"
+    r"arduino|raspberry|oscilloscope|multimeter|breadboard|resistor|capacitor|inductor|transistor|diode|ic)\b",
+    re.IGNORECASE,
+)
+
+
+def user_explicitly_requested_ai_image(user_text: str) -> bool:
+    """Return True only when the user explicitly asks to generate an illustration/picture."""
+    txt = (user_text or "").strip()
+    if not txt:
+        return False
+    if HARDWARE_OR_CIRCUIT_RE.search(txt):
+        return False
+    return bool(AI_IMAGE_VERB_RE.search(txt) and AI_IMAGE_NOUN_RE.search(txt))
+
+
+def clean_markdown_answer(text: str) -> str:
+    """Preserve tutor line-by-line Markdown and KaTeX formulas while normalizing spacing."""
+    cleaned = text.replace("\r\n", "\n").strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
 def clean_spoken_text(text: str) -> str:
-    """Strip markdown syntax and excess whitespace from prose and speech text."""
+    """Strip markdown and LaTeX symbols so TTS speaks clean natural prose."""
     cleaned = text.strip()
     cleaned = re.sub(r"```[\s\S]*?```", "", cleaned)
-    cleaned = re.sub(r"[`*_~#>•●▪◦]+", "", cleaned)
+    cleaned = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1 by \2", cleaned)
+    cleaned = re.sub(r"\\sqrt\{([^{}]+)\}", r"square root of \1", cleaned)
+    cleaned = re.sub(r"\\[a-zA-Z]+", " ", cleaned)
+    cleaned = re.sub(r"[\$`*_~#>•●▪◦{}]+", "", cleaned)
     cleaned = re.sub(r"^\s*[-+]\s+", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\s*\n+\s*", " ", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     return cleaned.strip()
+
+
+def sanitize_mermaid_code(raw_code: str | None) -> str | None:
+    """Validate and clean Mermaid diagram code, blocking script/HTML injections."""
+    if not raw_code or not isinstance(raw_code, str):
+        return None
+    code = raw_code.strip()
+    code = re.sub(r"^```(?:mermaid)?\s*|\s*```$", "", code, flags=re.IGNORECASE).strip()
+    if not code or len(code) > 6000:
+        return None
+    if re.search(r"<\s*script|javascript:|onerror=|onload=|<\s*iframe", code, re.IGNORECASE):
+        return None
+    allowed_starts = (
+        "flowchart",
+        "graph",
+        "statediagram",
+        "statediagram-v2",
+        "sequencediagram",
+    )
+    first_line = code.splitlines()[0].strip().lower()
+    if not any(first_line.startswith(prefix) for prefix in allowed_starts):
+        return None
+    return code
 
 
 def sanitize_svg(raw_svg: str | None) -> str | None:
@@ -375,69 +502,196 @@ def sanitize_svg(raw_svg: str | None) -> str | None:
 
     _clean_elem(root)
     if not root.attrib.get("viewBox"):
-        w = root.attrib.get("width", "620").replace("px", "").strip() or "620"
-        h = root.attrib.get("height", "320").replace("px", "").strip() or "320"
+        w = root.attrib.get("width", "620").replace("px", "").replace("pt", "").strip() or "620"
+        h = root.attrib.get("height", "320").replace("px", "").replace("pt", "").strip() or "320"
         root.set("viewBox", f"0 0 {w} {h}")
 
     return ET.tostring(root, encoding="unicode")
 
 
-def parse_chat_json(raw_text: str, user_text: str) -> dict:
-    """Parse structured Gemini chat JSON output with graceful fallback."""
+_LATEX_JSON_COLLISION_WORDS = (
+    "frac",
+    "text",
+    "texttt",
+    "textbf",
+    "tau",
+    "theta",
+    "times",
+    "tilde",
+    "triangle",
+    "tan",
+    "to",
+    "beta",
+    "bar",
+    "binom",
+    "bmod",
+    "big",
+    "rho",
+    "right",
+    "rightarrow",
+    "rangle",
+)
+
+
+def repair_json_escapes(text: str) -> str:
+    """Repair unescaped LaTeX backslashes inside LLM JSON responses before parsing."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "\\":
+                out.append("\\\\")
+                i += 2
+                continue
+            if nxt in ("t", "f", "r", "b"):
+                rest = text[i + 1 :]
+                matched_latex = False
+                for w in _LATEX_JSON_COLLISION_WORDS:
+                    if rest.startswith(w) and (
+                        len(rest) == len(w) or not rest[len(w)].isalpha()
+                    ):
+                        matched_latex = True
+                        break
+                if matched_latex:
+                    out.append("\\\\" + nxt)
+                    i += 2
+                    continue
+            if nxt in '"\\/bfnrt':
+                out.append("\\" + nxt)
+                i += 2
+                continue
+            if (
+                nxt == "u"
+                and i + 5 < n
+                and all(c in "0123456789abcdefABCDEF" for c in text[i + 2 : i + 6])
+            ):
+                out.append(text[i : i + 6])
+                i += 6
+                continue
+            out.append("\\\\" + nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _loads_relaxed_json_dict(raw_text: str) -> dict | None:
     text = raw_text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
 
-    data = None
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            data = parsed
-    except json.JSONDecodeError:
-        match = re.search(r"\{[\s\S]*\}", text)
-        if match:
+    candidates = [text]
+    match = re.search(r"\{[\s\S]*\}", text)
+    if match and match.group(0) != text:
+        candidates.append(match.group(0))
+
+    for cand in candidates:
+        for strict_mode in (True, False):
             try:
-                parsed = json.loads(match.group(0))
+                parsed = json.loads(cand, strict=strict_mode)
                 if isinstance(parsed, dict):
-                    data = parsed
+                    return parsed
             except json.JSONDecodeError:
                 pass
+        repaired = repair_json_escapes(cand)
+        for strict_mode in (True, False):
+            try:
+                parsed = json.loads(repaired, strict=strict_mode)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+    return None
+
+
+def parse_chat_json(raw_text: str, user_text: str) -> dict:
+    """Parse structured Gemini chat JSON output with graceful fallback."""
+    data = _loads_relaxed_json_dict(raw_text)
 
     if not data:
-        answer = clean_spoken_text(text)
+        fallback_raw = raw_text.strip()
+        if fallback_raw.startswith("{"):
+            ans_match = re.search(r'"answer"\s*:\s*"((?:\\.|[^"\\])*)"', fallback_raw)
+            if ans_match:
+                try:
+                    fallback_raw = json.loads('"' + repair_json_escapes(ans_match.group(1)) + '"', strict=False)
+                except Exception:
+                    fallback_raw = ans_match.group(1).replace("\\n", "\n")
+        answer = clean_markdown_answer(fallback_raw)
+        speech = clean_spoken_text(answer)
         lang = "tanglish" if looks_tanglish(user_text) or looks_tanglish(answer) else "english"
         return {
             "lang": lang,
             "answer": answer,
-            "speech": answer,
+            "speech": speech,
+            "visual_type": None,
+            "circuit_spec": None,
+            "mermaid_code": None,
+            "graph_spec": None,
+            "truth_table_spec": None,
+            "wikimedia_query": None,
             "diagram_svg": None,
             "image_prompt": None,
         }
 
     lang = str(data.get("lang", "")).strip().lower()
-    answer = clean_spoken_text(str(data.get("answer", "") or ""))
+    answer = clean_markdown_answer(str(data.get("answer", "") or ""))
     speech = clean_spoken_text(str(data.get("speech", "") or ""))
     if lang not in ("tanglish", "english"):
         lang = "tanglish" if looks_tanglish(user_text) or looks_tanglish(answer) else "english"
     if not speech:
-        speech = answer
-    if lang == "english":
-        speech = answer
+        speech = clean_spoken_text(answer)
 
-    diagram_svg = sanitize_svg(data.get("diagram_svg"))
+    visual_type_raw = str(data.get("visual_type") or "").strip().lower()
+    valid_types = {"circuit", "mermaid", "graph", "truth_table", "wikimedia_photo", "ai_image"}
+    visual_type = visual_type_raw if visual_type_raw in valid_types else None
+
+    circuit_spec = data.get("circuit_spec") if isinstance(data.get("circuit_spec"), dict) else None
+    mermaid_code = sanitize_mermaid_code(data.get("mermaid_code"))
+    graph_spec = data.get("graph_spec") if isinstance(data.get("graph_spec"), dict) else None
+    truth_table_spec = data.get("truth_table_spec") if isinstance(data.get("truth_table_spec"), dict) else None
+    wiki_raw = data.get("wikimedia_query")
+    wikimedia_query = str(wiki_raw).strip() if isinstance(wiki_raw, str) and wiki_raw.strip() else None
     image_prompt_raw = data.get("image_prompt")
     image_prompt = (
         str(image_prompt_raw).strip()
         if isinstance(image_prompt_raw, str) and image_prompt_raw.strip()
         else None
     )
-    if diagram_svg:
+
+    if not visual_type:
+        if circuit_spec:
+            visual_type = "circuit"
+        elif truth_table_spec:
+            visual_type = "truth_table"
+        elif graph_spec:
+            visual_type = "graph"
+        elif mermaid_code:
+            visual_type = "mermaid"
+        elif wikimedia_query:
+            visual_type = "wikimedia_photo"
+        elif image_prompt and user_explicitly_requested_ai_image(user_text):
+            visual_type = "ai_image"
+
+    if visual_type != "ai_image" or not user_explicitly_requested_ai_image(user_text):
         image_prompt = None
+        if visual_type == "ai_image":
+            visual_type = None
 
     return {
         "lang": lang,
         "answer": answer,
         "speech": speech,
-        "diagram_svg": diagram_svg,
+        "visual_type": visual_type,
+        "circuit_spec": circuit_spec,
+        "mermaid_code": mermaid_code,
+        "graph_spec": graph_spec,
+        "truth_table_spec": truth_table_spec,
+        "wikimedia_query": wikimedia_query,
+        "diagram_svg": sanitize_svg(data.get("diagram_svg")),
         "image_prompt": image_prompt,
     }

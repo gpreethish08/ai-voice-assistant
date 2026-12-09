@@ -2,12 +2,13 @@ import asyncio
 import base64
 import functools
 import io
+import json
 import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import edge_tts
 from dotenv import load_dotenv
@@ -20,13 +21,18 @@ from groq import Groq
 from pydantic import BaseModel, Field
 from supabase import Client, create_client
 
+from circuit_renderer import render_circuit_svg
+from graph_renderer import render_graph_svg, render_truth_table_svg
 from study_config import (
+    ALLOWED_IMAGE_MIMES,
     ALLOWED_SVG_TAGS,
     ENGLISH_VOICE,
     FLASH_MODEL_CANDIDATES,
     HARD_CURRENT_RE,
+    IMAGE_LIMIT_PER_DAY,
     IMAGE_MODEL_CANDIDATES,
     MAX_AUDIO_UPLOAD_BYTES,
+    MAX_IMAGE_UPLOAD_BYTES,
     MIME_TO_EXT,
     RATE_LIMIT_PER_DAY,
     RATE_LIMIT_PER_MINUTE,
@@ -37,10 +43,12 @@ from study_config import (
     SYSTEM_PROMPT,
     TAMIL_VOICES,
     TANGLISH_HINTS,
+    VERIFY_DIAGRAM_PROMPT,
     XLINK_NS,
     _increment_rate_row,
     _parse_iso_utc,
     classify_supabase_error,
+    clean_markdown_answer,
     clean_spoken_text,
     format_supabase_error,
     format_wait_duration,
@@ -51,9 +59,12 @@ from study_config import (
     next_turn_timestamps,
     parse_chat_json,
     redact_secrets,
+    sanitize_mermaid_code,
     sanitize_svg,
     should_use_search,
+    user_explicitly_requested_ai_image,
 )
+from wikimedia_client import search_wikimedia_image
 
 logger = logging.getLogger("study_buddy")
 if not logger.handlers:
@@ -74,6 +85,7 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 SUPABASE_PUBLISHABLE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 GEMINI_SEARCH_MODEL = os.getenv("GEMINI_SEARCH_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").strip() or "gemini-3.1-flash-image"
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 
 
@@ -125,18 +137,12 @@ class ChatRequest(BaseModel):
     input_mode: Literal["voice", "text"] = "text"
     use_search: bool = True
     messages: list[ChatMessage] = Field(min_length=1)
+    image_base64: str | None = None
+    image_mime: str | None = None
 
 
 class CreateChatRequest(BaseModel):
     title: str | None = None
-
-
-class ChatResponseSchema(BaseModel):
-    lang: Literal["tanglish", "english"]
-    answer: str
-    speech: str
-    diagram_svg: str | None = None
-    image_prompt: str | None = None
 
 
 class SpeakRequest(BaseModel):
@@ -325,7 +331,8 @@ async def require_rate_limited_user(
     return user
 
 
-def try_consume_search_quota(user_id: str) -> bool:
+def try_consume_daily_quota(user_id: str, kind: str, daily_limit: int) -> bool:
+    """Atomically check and increment a daily per-user quota (e.g. search, image)."""
     try:
         sb = get_supabase_client()
     except HTTPException:
@@ -336,15 +343,16 @@ def try_consume_search_quota(user_id: str) -> bool:
             "check_and_increment_rate_limit",
             {
                 "p_user_id": user_id,
-                "p_kind": "search",
-                "p_minute_limit": SEARCH_LIMIT_PER_DAY,
-                "p_day_limit": SEARCH_LIMIT_PER_DAY,
+                "p_kind": kind,
+                "p_minute_limit": daily_limit,
+                "p_day_limit": daily_limit,
             },
         ).execute()
     except Exception as exc:
         if not is_missing_rpc_error(exc):
             logger.error(
-                "Search quota check failed [%s] stage=rpc user=%s: %s",
+                "Quota check failed kind=%s [%s] stage=rpc user=%s: %s",
+                kind,
                 classify_supabase_error(exc),
                 user_id,
                 redact_secrets(str(exc)),
@@ -366,7 +374,7 @@ def try_consume_search_quota(user_id: str) -> bool:
             sb.table("rate_limits")
             .select("id,user_id,kind,window_start,count")
             .eq("user_id", user_id)
-            .eq("kind", "search")
+            .eq("kind", kind)
             .gte("window_start", day_start.isoformat())
             .execute()
             .data
@@ -374,7 +382,8 @@ def try_consume_search_quota(user_id: str) -> bool:
         )
     except Exception as exc:
         logger.error(
-            "Search quota check failed [%s] stage=select user=%s: %s",
+            "Quota check failed kind=%s [%s] stage=select user=%s: %s",
+            kind,
             classify_supabase_error(exc),
             user_id,
             redact_secrets(str(exc)),
@@ -384,14 +393,15 @@ def try_consume_search_quota(user_id: str) -> bool:
 
     existing = rows[0] if rows else None
     current_count = int(existing.get("count") or 0) if existing else 0
-    if current_count >= SEARCH_LIMIT_PER_DAY:
+    if current_count >= daily_limit:
         return False
 
     try:
-        _increment_rate_row(sb, user_id, day_start.isoformat(), "search", existing, True)
+        _increment_rate_row(sb, user_id, day_start.isoformat(), kind, existing, True)
     except Exception as exc:
         logger.error(
-            "Search quota check failed [%s] stage=write user=%s: %s",
+            "Quota check failed kind=%s [%s] stage=write user=%s: %s",
+            kind,
             classify_supabase_error(exc),
             user_id,
             redact_secrets(str(exc)),
@@ -399,6 +409,10 @@ def try_consume_search_quota(user_id: str) -> bool:
         )
         return False
     return True
+
+
+def try_consume_search_quota(user_id: str) -> bool:
+    return try_consume_daily_quota(user_id, "search", SEARCH_LIMIT_PER_DAY)
 
 
 def persist_chat_turn(
@@ -409,9 +423,11 @@ def persist_chat_turn(
     lang: str,
     diagram_svg: str | None = None,
     image_url: str | None = None,
+    visual_meta: dict[str, Any] | None = None,
+    chat_title_hint: str | None = None,
 ) -> tuple[str, str]:
     sb = get_supabase_client()
-    derived_title = make_chat_title(user_text)
+    derived_title = make_chat_title(chat_title_hint or user_text)
     active_title = derived_title
 
     if chat_id:
@@ -445,6 +461,7 @@ def persist_chat_turn(
         active_title = created.data[0].get("title") or derived_title
 
     t_user, t_ai = next_turn_timestamps()
+    meta_payload = visual_meta or None
 
     rows_full = [
         {
@@ -454,6 +471,7 @@ def persist_chat_turn(
             "lang": lang,
             "diagram_svg": None,
             "image_url": None,
+            "visual_meta": None,
             "created_at": t_user,
         },
         {
@@ -463,6 +481,7 @@ def persist_chat_turn(
             "lang": lang,
             "diagram_svg": diagram_svg,
             "image_url": image_url,
+            "visual_meta": meta_payload,
             "created_at": t_ai,
         },
     ]
@@ -470,37 +489,125 @@ def persist_chat_turn(
         sb.table("messages").insert(rows_full).execute()
     except Exception as exc:
         msg = str(exc).lower()
-        if any(k in msg for k in ("42703", "pgrst204", "diagram_svg", "image_url")):
-            rows_basic = [
-                {
-                    "chat_id": chat_id,
-                    "role": "user",
-                    "content": user_text,
-                    "lang": lang,
-                    "created_at": t_user,
-                },
-                {
-                    "chat_id": chat_id,
-                    "role": "assistant",
-                    "content": answer,
-                    "lang": lang,
-                    "created_at": t_ai,
-                },
+        if "visual_meta" in msg or "42703" in msg or "pgrst204" in msg:
+            rows_no_meta = [
+                {k: v for k, v in r.items() if k != "visual_meta"}
+                for r in rows_full
             ]
-            sb.table("messages").insert(rows_basic).execute()
+            try:
+                sb.table("messages").insert(rows_no_meta).execute()
+            except Exception as exc2:
+                msg2 = str(exc2).lower()
+                if any(k in msg2 for k in ("42703", "pgrst204", "diagram_svg", "image_url")):
+                    rows_basic = [
+                        {
+                            "chat_id": chat_id,
+                            "role": "user",
+                            "content": user_text,
+                            "lang": lang,
+                            "created_at": t_user,
+                        },
+                        {
+                            "chat_id": chat_id,
+                            "role": "assistant",
+                            "content": answer,
+                            "lang": lang,
+                            "created_at": t_ai,
+                        },
+                    ]
+                    sb.table("messages").insert(rows_basic).execute()
+                else:
+                    raise
         else:
             raise
     return chat_id, active_title
 
 
-def _build_gemini_contents(messages: list[ChatMessage]) -> list[types.Content]:
+def _decode_and_validate_image(
+    image_base64: str | None,
+    image_mime: str | None,
+) -> tuple[bytes | None, str | None]:
+    if not image_base64 or not image_base64.strip():
+        return None, None
+
+    raw = image_base64.strip()
+    mime = (image_mime or "").strip().lower()
+    if raw.startswith("data:"):
+        header, _, b64_part = raw.partition(",")
+        if not b64_part:
+            raise HTTPException(status_code=400, detail="Could not read the uploaded image.")
+        match = re.match(r"data:([^;]+);base64", header, re.IGNORECASE)
+        if match and not mime:
+            mime = match.group(1).strip().lower()
+        raw = b64_part.strip()
+
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if not mime:
+        mime = "image/jpeg"
+    if mime not in ALLOWED_IMAGE_MIMES:
+        raise HTTPException(status_code=400, detail="Please upload a PNG, JPG, or WEBP image.")
+
+    max_b64_chars = (MAX_IMAGE_UPLOAD_BYTES * 4 // 3) + 1024
+    if len(raw) > max_b64_chars:
+        raise HTTPException(
+            status_code=413,
+            detail="Image is too large. Please keep uploaded images under 2 MB.",
+        )
+
+    try:
+        img_bytes = base64.b64decode(raw, validate=True)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not decode the uploaded image. Please try another file.",
+        ) from exc
+
+    if len(img_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Image is too large. Please keep uploaded images under 2 MB.",
+        )
+    if len(img_bytes) < 32:
+        raise HTTPException(status_code=400, detail="Uploaded image appears empty or corrupted.")
+
+    is_png = img_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = img_bytes.startswith(b"\xff\xd8\xff")
+    is_webp = img_bytes.startswith(b"RIFF") and img_bytes[8:12] == b"WEBP"
+    if not (is_png or is_jpeg or is_webp):
+        raise HTTPException(status_code=400, detail="Unsupported image format. Please use PNG, JPG, or WEBP.")
+
+    actual_mime = "image/png" if is_png else ("image/webp" if is_webp else "image/jpeg")
+    return img_bytes, actual_mime
+
+
+def _build_gemini_contents(
+    messages: list[ChatMessage],
+    image_bytes: bytes | None = None,
+    image_mime: str | None = None,
+) -> list[types.Content]:
     contents: list[types.Content] = []
-    for msg in messages:
+    default_img_prompt = (
+        "Carefully examine this image. Read every formula, problem statement, circuit schematic, "
+        "graph, table, or note in the image, and explain or solve it step by step. "
+        "If any part is blurry or unreadable, clearly say what is unclear and ask for a clearer photo."
+    )
+    last_idx = len(messages) - 1
+    for idx, msg in enumerate(messages):
         text = msg.content.strip()
-        if not text:
+        is_last_user = idx == last_idx and msg.role == "user"
+        if not text and not (is_last_user and image_bytes):
             continue
         role = "user" if msg.role == "user" else "model"
-        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=text)]))
+        parts: list[types.Part] = []
+        if is_last_user and image_bytes and image_mime:
+            prompt_text = text or default_img_prompt
+            parts.append(types.Part.from_text(text=prompt_text))
+            parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime))
+        else:
+            parts.append(types.Part.from_text(text=text))
+        contents.append(types.Content(role=role, parts=parts))
+
     if not contents or contents[-1].role != "user":
         raise HTTPException(status_code=400, detail="Latest message must be from the user.")
     return contents
@@ -515,9 +622,13 @@ def _get_flash_candidates() -> list[tuple[str, dict | None]]:
     return candidates
 
 
-def call_gemini_chat(messages: list[ChatMessage]) -> dict:
+def call_gemini_chat(
+    messages: list[ChatMessage],
+    image_bytes: bytes | None = None,
+    image_mime: str | None = None,
+) -> dict:
     client = get_gemini_client(timeout_ms=25000)
-    contents = _build_gemini_contents(messages)
+    contents = _build_gemini_contents(messages, image_bytes=image_bytes, image_mime=image_mime)
     latest_user_text = messages[-1].content.strip()
     last_error: Exception | None = None
     for model_name, thinking_kwargs in _get_flash_candidates():
@@ -525,7 +636,6 @@ def call_gemini_chat(messages: list[ChatMessage]) -> dict:
             cfg_kwargs: dict = {
                 "system_instruction": SYSTEM_PROMPT,
                 "response_mime_type": "application/json",
-                "response_schema": ChatResponseSchema,
                 "temperature": 0.6,
             }
             if thinking_kwargs:
@@ -566,9 +676,13 @@ def _extract_grounding_sources(response) -> list[dict[str, str]]:
     return sources
 
 
-def call_gemini_with_search(messages: list[ChatMessage]) -> tuple[dict, list[dict[str, str]]]:
+def call_gemini_with_search(
+    messages: list[ChatMessage],
+    image_bytes: bytes | None = None,
+    image_mime: str | None = None,
+) -> tuple[dict, list[dict[str, str]]]:
     client = get_gemini_client(timeout_ms=25000)
-    contents = _build_gemini_contents(messages)
+    contents = _build_gemini_contents(messages, image_bytes=image_bytes, image_mime=image_mime)
     latest_user_text = messages[-1].content.strip()
     search_model = os.getenv("GEMINI_SEARCH_MODEL", "").strip() or GEMINI_SEARCH_MODEL
     response = client.models.generate_content(
@@ -588,11 +702,20 @@ def call_gemini_with_search(messages: list[ChatMessage]) -> tuple[dict, list[dic
     return reply, sources
 
 
+def _get_image_candidates() -> list[str]:
+    primary = os.getenv("GEMINI_IMAGE_MODEL", "").strip() or GEMINI_IMAGE_MODEL
+    ordered: list[str] = []
+    for name in [primary, *IMAGE_MODEL_CANDIDATES]:
+        if name and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
 def generate_concept_image(prompt: str) -> tuple[str | None, str | None]:
     client = get_gemini_client(timeout_ms=30000)
     last_err: Exception | None = None
 
-    for model_name in IMAGE_MODEL_CANDIDATES:
+    for model_name in _get_image_candidates():
         try:
             resp = client.models.generate_content(
                 model=model_name,
@@ -611,12 +734,149 @@ def generate_concept_image(prompt: str) -> tuple[str | None, str | None]:
                         return f"data:{mime};base64,{b64}", None
         except Exception as exc:
             last_err = exc
+            logger.error(
+                "AI image generation failed model=%s: %s",
+                model_name,
+                redact_secrets(str(exc)),
+                exc_info=True,
+            )
             continue
 
     err_str = str(last_err or "").lower()
     if "429" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
-        return None, "Image generation free quota is full right now, so here is the text explanation."
-    return None, "Could not generate an illustration right now, continuing with the text explanation."
+        return None, "Image generation free quota is full right now, so here is the explanation instead."
+    return None, "Could not generate a picture right now, so here is the explanation instead."
+
+
+def verify_and_fix_diagram_spec(user_text: str, reply: dict) -> dict:
+    """Ask Gemini once to verify component connections, values, and syntax before rendering."""
+    visual_type = reply.get("visual_type")
+    if visual_type not in {"circuit", "mermaid", "graph", "truth_table"}:
+        return reply
+
+    spec_key_map = {
+        "circuit": "circuit_spec",
+        "mermaid": "mermaid_code",
+        "graph": "graph_spec",
+        "truth_table": "truth_table_spec",
+    }
+    spec_key = spec_key_map[visual_type]
+    current_spec = reply.get(spec_key)
+    if not current_spec:
+        return reply
+
+    payload = {
+        "question": user_text,
+        "visual_type": visual_type,
+        "spec": current_spec,
+        "answer_excerpt": (reply.get("answer") or "")[:700],
+    }
+
+    client = get_gemini_client(timeout_ms=12000)
+    last_exc: Exception | None = None
+    for model_name, thinking_kwargs in _get_flash_candidates()[:2]:
+        try:
+            cfg_kwargs: dict = {
+                "system_instruction": VERIFY_DIAGRAM_PROMPT,
+                "response_mime_type": "application/json",
+                "temperature": 0.1,
+            }
+            if thinking_kwargs:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(**thinking_kwargs)
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=json.dumps(payload, ensure_ascii=False),
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+            raw = (resp.text or "").strip()
+            if not raw:
+                return reply
+            if raw.startswith("```"):
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+            verified = json.loads(raw)
+            if not isinstance(verified, dict):
+                return reply
+
+            updated = dict(reply)
+            if visual_type == "mermaid":
+                candidate = verified.get("mermaid_code") or verified.get("spec")
+                clean = sanitize_mermaid_code(candidate if isinstance(candidate, str) else None)
+                if clean:
+                    updated["mermaid_code"] = clean
+            else:
+                candidate = verified.get(spec_key) or verified.get("spec")
+                if isinstance(candidate, dict) and candidate:
+                    updated[spec_key] = candidate
+            return updated
+        except Exception as exc:
+            last_exc = exc
+            err_str = str(exc).lower()
+            if any(k in err_str for k in ("404", "not found", "503", "504", "unavailable", "deadline", "timeout", "429")):
+                continue
+            break
+
+    logger.warning(
+        "Diagram verification skipped visual_type=%s: %s",
+        visual_type,
+        redact_secrets(str(last_exc)),
+    )
+    return reply
+
+
+def _resolve_visual_artifacts(user_id: str, user_text: str, reply: dict) -> dict[str, Any]:
+    """Verify diagram specs and render deterministic SVG / Mermaid / Wikimedia / gated AI photo."""
+    verified = verify_and_fix_diagram_spec(user_text, reply)
+    visual_type = verified.get("visual_type")
+
+    diagram_svg: str | None = None
+    circuit_netlist: list[str] = []
+    circuit_title: str | None = None
+    mermaid_code: str | None = None
+    image_url: str | None = None
+    image_error: str | None = None
+    photo_meta: dict[str, str] | None = None
+
+    if visual_type == "circuit" and isinstance(verified.get("circuit_spec"), dict):
+        raw_svg, circuit_netlist, circuit_title = render_circuit_svg(verified["circuit_spec"])
+        diagram_svg = sanitize_svg(raw_svg)
+    elif visual_type == "graph" and isinstance(verified.get("graph_spec"), dict):
+        diagram_svg = sanitize_svg(render_graph_svg(verified["graph_spec"]))
+    elif visual_type == "truth_table" and isinstance(verified.get("truth_table_spec"), dict):
+        diagram_svg = sanitize_svg(render_truth_table_svg(verified["truth_table_spec"]))
+    elif visual_type == "mermaid" and verified.get("mermaid_code"):
+        mermaid_code = sanitize_mermaid_code(verified.get("mermaid_code"))
+    elif visual_type == "wikimedia_photo":
+        query = verified.get("wikimedia_query") or user_text
+        photo_meta = search_wikimedia_image(query)
+        if photo_meta and photo_meta.get("url"):
+            image_url = photo_meta["url"]
+        else:
+            image_error = "No matching open-license reference photo was found on Wikimedia Commons."
+    elif (
+        visual_type == "ai_image"
+        and verified.get("image_prompt")
+        and user_explicitly_requested_ai_image(user_text)
+    ):
+        if not try_consume_daily_quota(user_id, "image", IMAGE_LIMIT_PER_DAY):
+            image_error = (
+                f"You have reached today's AI picture limit ({IMAGE_LIMIT_PER_DAY}/day), "
+                "so here is the explanation instead."
+            )
+        else:
+            image_url, image_error = generate_concept_image(verified["image_prompt"])
+
+    if not diagram_svg and not mermaid_code and not image_url and verified.get("diagram_svg"):
+        diagram_svg = sanitize_svg(verified.get("diagram_svg"))
+
+    return {
+        "diagram_svg": diagram_svg,
+        "circuit_netlist": circuit_netlist,
+        "circuit_title": circuit_title,
+        "mermaid_code": mermaid_code,
+        "image_url": image_url,
+        "image_error": image_error,
+        "photo_meta": photo_meta,
+    }
 
 
 @app.get("/")
@@ -784,21 +1044,34 @@ async def get_chat_messages(
         try:
             res = (
                 sb.table("messages")
-                .select("id,chat_id,role,content,lang,diagram_svg,image_url,created_at")
+                .select("id,chat_id,role,content,lang,diagram_svg,image_url,visual_meta,created_at")
                 .eq("chat_id", chat_id)
                 .order("created_at", desc=False)
                 .execute()
             )
         except Exception as exc:
             msg = str(exc).lower()
-            if any(k in msg for k in ("42703", "pgrst204", "diagram_svg", "image_url")):
-                res = (
-                    sb.table("messages")
-                    .select("id,chat_id,role,content,lang,created_at")
-                    .eq("chat_id", chat_id)
-                    .order("created_at", desc=False)
-                    .execute()
-                )
+            if "visual_meta" in msg or "42703" in msg or "pgrst204" in msg:
+                try:
+                    res = (
+                        sb.table("messages")
+                        .select("id,chat_id,role,content,lang,diagram_svg,image_url,created_at")
+                        .eq("chat_id", chat_id)
+                        .order("created_at", desc=False)
+                        .execute()
+                    )
+                except Exception as exc2:
+                    msg2 = str(exc2).lower()
+                    if any(k in msg2 for k in ("42703", "pgrst204", "diagram_svg", "image_url")):
+                        res = (
+                            sb.table("messages")
+                            .select("id,chat_id,role,content,lang,created_at")
+                            .eq("chat_id", chat_id)
+                            .order("created_at", desc=False)
+                            .execute()
+                        )
+                    else:
+                        raise
             else:
                 raise
         return res.data or []
@@ -879,10 +1152,12 @@ async def chat(
     req: ChatRequest,
     user: AuthenticatedUser = Depends(require_rate_limited_user),
 ):
-    if not req.messages or not req.messages[-1].content.strip():
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+    raw_user_text = (req.messages[-1].content or "").strip() if req.messages else ""
+    img_bytes, img_mime = _decode_and_validate_image(req.image_base64, req.image_mime)
+    if not raw_user_text and not img_bytes:
+        raise HTTPException(status_code=400, detail="Please type a question or attach an image.")
 
-    user_text = req.messages[-1].content.strip()
+    effective_question = raw_user_text or "Solve or explain what is shown in this image step by step."
 
     if req.chat_id:
         def _verify_owner():
@@ -910,13 +1185,15 @@ async def chat(
     search_note: str | None = None
     reply: dict | None = None
 
-    if req.use_search and should_use_search(user_text):
+    if req.use_search and raw_user_text and should_use_search(raw_user_text):
         has_search_quota = await asyncio.to_thread(try_consume_search_quota, user.user_id)
         if not has_search_quota:
             search_note = f"You have reached today's web search limit ({SEARCH_LIMIT_PER_DAY}/day), so I answered without searching the web."
         else:
             try:
-                reply, sources = await asyncio.to_thread(call_gemini_with_search, req.messages)
+                reply, sources = await asyncio.to_thread(
+                    call_gemini_with_search, req.messages, img_bytes, img_mime
+                )
                 if reply and reply.get("answer"):
                     used_search = True
                 else:
@@ -929,7 +1206,7 @@ async def chat(
 
     if reply is None:
         try:
-            reply = await asyncio.to_thread(call_gemini_chat, req.messages)
+            reply = await asyncio.to_thread(call_gemini_chat, req.messages, img_bytes, img_mime)
             if not reply["answer"]:
                 raise RuntimeError("Empty response from Gemini.")
         except HTTPException:
@@ -940,24 +1217,46 @@ async def chat(
                 detail=f"AI reply failed: {redact_secrets(str(exc))}",
             ) from exc
 
-    safe_diagram_svg = sanitize_svg(reply.get("diagram_svg"))
-    image_url: str | None = None
-    image_error: str | None = None
-    if reply["image_prompt"] and not safe_diagram_svg:
-        image_url, image_error = await asyncio.to_thread(
-            generate_concept_image, reply["image_prompt"]
-        )
+    visuals = await asyncio.to_thread(_resolve_visual_artifacts, user.user_id, effective_question, reply)
+    safe_diagram_svg = visuals["diagram_svg"]
+    circuit_netlist = visuals["circuit_netlist"]
+    circuit_title = visuals["circuit_title"]
+    mermaid_code = visuals["mermaid_code"]
+    image_url = visuals["image_url"]
+    image_error = visuals["image_error"]
+    photo_meta = visuals["photo_meta"]
+
+    if img_bytes:
+        user_db_text = f"{raw_user_text}\n[image attached]" if raw_user_text else "[image attached]"
+    else:
+        user_db_text = raw_user_text
+
+    visual_meta: dict[str, Any] = {}
+    if circuit_netlist:
+        visual_meta["circuit_netlist"] = circuit_netlist
+    if circuit_title:
+        visual_meta["circuit_title"] = circuit_title
+    if mermaid_code:
+        visual_meta["mermaid_code"] = mermaid_code
+    if photo_meta:
+        visual_meta["photo_meta"] = photo_meta
+    if used_search:
+        visual_meta["used_search"] = True
+    if sources:
+        visual_meta["sources"] = sources
 
     try:
         chat_id, title = await asyncio.to_thread(
             persist_chat_turn,
             user.user_id,
             req.chat_id,
-            user_text,
+            user_db_text,
             reply["answer"],
             reply["lang"],
             safe_diagram_svg,
             image_url,
+            visual_meta,
+            raw_user_text or "Image question",
         )
     except HTTPException:
         raise
@@ -972,8 +1271,12 @@ async def chat(
         "answer": reply["answer"],
         "speech": reply["speech"],
         "diagram_svg": safe_diagram_svg,
+        "circuit_netlist": circuit_netlist,
+        "circuit_title": circuit_title,
+        "mermaid_code": mermaid_code,
         "image_url": image_url,
         "image_error": image_error,
+        "photo_meta": photo_meta,
         "used_search": used_search,
         "sources": sources,
         "search_note": search_note,
