@@ -202,13 +202,58 @@ async function ensureAuthConfig() {
   if (authConfig && authConfig.supabase_url && authConfig.supabase_publishable_key) {
     return authConfig;
   }
-  const res = await fetch("/api/auth-config");
+  let res;
+  try {
+    res = await fetch("/api/auth-config");
+  } catch (err) {
+    throw new Error("Could not connect to Study Buddy server. Please check your internet connection.");
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.detail || "Authentication is not configured on the server.");
   }
   authConfig = data;
   return authConfig;
+}
+
+async function supabaseAuthFetch(proxyPath, directPath, options = {}) {
+  const { method = "POST", body = null, bearerToken = null, signal = null } = options;
+  const headers = { "Content-Type": "application/json" };
+  if (bearerToken) headers.Authorization = "Bearer " + bearerToken;
+
+  let res = null;
+  try {
+    res = await fetch(proxyPath, {
+      method,
+      headers,
+      body: body !== null ? JSON.stringify(body) : undefined,
+      signal,
+    });
+  } catch (proxyErr) {
+    if (proxyErr && proxyErr.name === "AbortError") throw proxyErr;
+    res = null;
+  }
+
+  if (!res || res.status === 404 || res.status === 405) {
+    const cfg = await ensureAuthConfig();
+    const directHeaders = {
+      "Content-Type": "application/json",
+      apikey: cfg.supabase_publishable_key,
+    };
+    if (bearerToken) directHeaders.Authorization = "Bearer " + bearerToken;
+    try {
+      res = await fetch(`${cfg.supabase_url}/auth/v1${directPath}`, {
+        method,
+        headers: directHeaders,
+        body: body !== null ? JSON.stringify(body) : undefined,
+        signal,
+      });
+    } catch (directErr) {
+      if (directErr && directErr.name === "AbortError") throw directErr;
+      throw new Error("Could not connect to the login server. Check your internet connection and try again.");
+    }
+  }
+  return res;
 }
 
 async function refreshSessionIfNeeded(forceRefresh = false) {
@@ -220,14 +265,9 @@ async function refreshSessionIfNeeded(forceRefresh = false) {
   if (!authSession.refresh_token) return !forceRefresh;
 
   try {
-    const cfg = await ensureAuthConfig();
-    const res = await fetch(`${cfg.supabase_url}/auth/v1/token?grant_type=refresh_token`, {
+    const res = await supabaseAuthFetch("/api/auth/refresh", "/token?grant_type=refresh_token", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: cfg.supabase_publishable_key,
-      },
-      body: JSON.stringify({ refresh_token: authSession.refresh_token }),
+      body: { refresh_token: authSession.refresh_token },
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.access_token) return false;
@@ -256,15 +296,11 @@ async function logoutUser(message = "") {
   const token = authSession && authSession.access_token;
   if (token) {
     try {
-      const cfg = await ensureAuthConfig();
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 2000);
-      await fetch(`${cfg.supabase_url}/auth/v1/logout`, {
+      await supabaseAuthFetch("/api/auth/logout", "/logout", {
         method: "POST",
-        headers: {
-          apikey: cfg.supabase_publishable_key,
-          Authorization: "Bearer " + token,
-        },
+        bearerToken: token,
         signal: ctrl.signal,
       }).finally(() => clearTimeout(timer));
     } catch (e) {}
@@ -330,17 +366,13 @@ authForm.onsubmit = async (e) => {
     }
     authSubmit.disabled = true;
     try {
-      const cfg = await ensureAuthConfig();
       const redirectTo = window.location.origin;
-      const res = await fetch(
-        `${cfg.supabase_url}/auth/v1/recover?redirect_to=${encodeURIComponent(redirectTo)}`,
+      const res = await supabaseAuthFetch(
+        "/api/auth/recover",
+        `/recover?redirect_to=${encodeURIComponent(redirectTo)}`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            apikey: cfg.supabase_publishable_key,
-          },
-          body: JSON.stringify({ email, redirect_to: redirectTo }),
+          body: { email, redirect_to: redirectTo },
         }
       );
       const data = await res.json().catch(() => ({}));
@@ -367,15 +399,10 @@ authForm.onsubmit = async (e) => {
     }
     authSubmit.disabled = true;
     try {
-      const cfg = await ensureAuthConfig();
-      const res = await fetch(`${cfg.supabase_url}/auth/v1/user`, {
+      const res = await supabaseAuthFetch("/api/auth/user", "/user", {
         method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          apikey: cfg.supabase_publishable_key,
-          Authorization: "Bearer " + recoverySession.access_token,
-        },
-        body: JSON.stringify({ password }),
+        bearerToken: recoverySession.access_token,
+        body: { password },
       });
       const updatedUser = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -387,13 +414,9 @@ authForm.onsubmit = async (e) => {
 
       if (userObj && userObj.email) {
         try {
-          const loginRes = await fetch(`${cfg.supabase_url}/auth/v1/token?grant_type=password`, {
+          const loginRes = await supabaseAuthFetch("/api/auth/login", "/token?grant_type=password", {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              apikey: cfg.supabase_publishable_key,
-            },
-            body: JSON.stringify({ email: userObj.email, password }),
+            body: { email: userObj.email, password },
           });
           const loginData = await loginRes.json().catch(() => ({}));
           if (loginRes.ok && loginData.access_token) {
@@ -424,21 +447,16 @@ authForm.onsubmit = async (e) => {
 
   authSubmit.disabled = true;
   try {
-    const cfg = await ensureAuthConfig();
     const redirectTo = window.location.origin;
-    const endpoint =
-      authMode === "signup"
-        ? `${cfg.supabase_url}/auth/v1/signup?redirect_to=${encodeURIComponent(redirectTo)}`
-        : `${cfg.supabase_url}/auth/v1/token?grant_type=password`;
-
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: cfg.supabase_publishable_key,
-      },
-      body: JSON.stringify({ email, password }),
-    });
+    const isSignup = authMode === "signup";
+    const res = await supabaseAuthFetch(
+      isSignup ? "/api/auth/signup" : "/api/auth/login",
+      isSignup ? `/signup?redirect_to=${encodeURIComponent(redirectTo)}` : "/token?grant_type=password",
+      {
+        method: "POST",
+        body: isSignup ? { email, password, redirect_to: redirectTo } : { email, password },
+      }
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.msg || data.error_description || data.error || "Authentication failed.");
@@ -455,7 +473,11 @@ authForm.onsubmit = async (e) => {
       throw new Error("Could not sign in. Please try again.");
     }
   } catch (err) {
-    setAuthMessage(err.message || "Authentication failed.");
+    const rawMsg = (err && err.message) ? String(err.message) : "";
+    const friendly = /failed to fetch/i.test(rawMsg)
+      ? "Could not connect to the login server. Check your internet connection and try again."
+      : rawMsg;
+    setAuthMessage(friendly || "Authentication failed.");
   } finally {
     authSubmit.disabled = false;
   }

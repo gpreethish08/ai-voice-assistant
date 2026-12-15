@@ -1508,14 +1508,9 @@ async function handleRecoveryReturn() {
   const queryType = queryParams.get("type");
   if (tokenHash && queryType === "recovery") {
     try {
-      const cfg = await ensureAuthConfig();
-      const res = await fetch(`${cfg.supabase_url}/auth/v1/verify`, {
+      const res = await supabaseAuthFetch("/api/auth/verify", "/verify", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          apikey: cfg.supabase_publishable_key,
-        },
-        body: JSON.stringify({ token_hash: tokenHash, type: "recovery" }),
+        body: { token_hash: tokenHash, type: "recovery" },
       });
       const data = await res.json().catch(() => ({}));
       window.history.replaceState({ screen: "auth" }, "", "/#reset");

@@ -9,6 +9,9 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import edge_tts
 from dotenv import load_dotenv
@@ -974,6 +977,156 @@ async def auth_config():
         "supabase_url": url,
         "supabase_publishable_key": pub_key,
     }
+
+
+def _extract_bearer_from_header(authorization: str | None) -> str | None:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    token = authorization[7:].strip()
+    return token or None
+
+
+async def _proxy_supabase_auth(
+    method: str,
+    auth_path: str,
+    payload: dict[str, Any] | None = None,
+    query: dict[str, str] | None = None,
+    bearer_token: str | None = None,
+) -> JSONResponse:
+    """Proxy frontend auth operations to Supabase Auth using ONLY SUPABASE_PUBLISHABLE_KEY."""
+    base_url = (os.getenv("SUPABASE_URL", "").strip() or SUPABASE_URL).rstrip("/")
+    pub_key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip() or SUPABASE_PUBLISHABLE_KEY
+    if not base_url or not pub_key:
+        raise HTTPException(status_code=503, detail="Authentication is not configured on the server.")
+
+    target = f"{base_url}/auth/v1{auth_path}"
+    if query:
+        clean_q = {k: v for k, v in query.items() if v}
+        if clean_q:
+            target = f"{target}?{urllib.parse.urlencode(clean_q)}"
+
+    headers: dict[str, str] = {
+        "apikey": pub_key,
+        "Accept": "application/json",
+    }
+    body_bytes: bytes | None = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body_bytes = json.dumps(payload).encode("utf-8")
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+
+    def _call() -> tuple[int, dict[str, Any]]:
+        req = urllib.request.Request(target, data=body_bytes, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                parsed = json.loads(raw) if raw else {}
+                return resp.status, (parsed if isinstance(parsed, dict) else {})
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace").strip()
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except Exception:
+                parsed = {"msg": raw or "Authentication request failed."}
+            return exc.code, (parsed if isinstance(parsed, dict) else {"msg": str(parsed)})
+
+    try:
+        status_code, data = await asyncio.to_thread(_call)
+        return JSONResponse(
+            status_code=status_code,
+            content=data,
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception as exc:
+        logger.error("Auth proxy upstream error path=%s: %s", auth_path, redact_secrets(str(exc)))
+        return JSONResponse(
+            status_code=503,
+            content={"msg": "Authentication service is temporarily unreachable. Please try again."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.post("/api/auth/login")
+async def auth_login(payload: dict[str, Any] = Body(...)):
+    return await _proxy_supabase_auth(
+        "POST",
+        "/token",
+        {"email": str(payload.get("email") or "").strip(), "password": str(payload.get("password") or "")},
+        query={"grant_type": "password"},
+    )
+
+
+@app.post("/api/auth/signup")
+async def auth_signup(payload: dict[str, Any] = Body(...)):
+    redirect_to = str(payload.get("redirect_to") or "").strip()
+    return await _proxy_supabase_auth(
+        "POST",
+        "/signup",
+        {"email": str(payload.get("email") or "").strip(), "password": str(payload.get("password") or "")},
+        query={"redirect_to": redirect_to} if redirect_to else None,
+    )
+
+
+@app.post("/api/auth/refresh")
+async def auth_refresh(payload: dict[str, Any] = Body(...)):
+    return await _proxy_supabase_auth(
+        "POST",
+        "/token",
+        {"refresh_token": str(payload.get("refresh_token") or "")},
+        query={"grant_type": "refresh_token"},
+    )
+
+
+@app.post("/api/auth/recover")
+async def auth_recover(payload: dict[str, Any] = Body(...)):
+    email = str(payload.get("email") or "").strip()
+    redirect_to = str(payload.get("redirect_to") or "").strip()
+    body = {"email": email}
+    if redirect_to:
+        body["redirect_to"] = redirect_to
+    return await _proxy_supabase_auth(
+        "POST",
+        "/recover",
+        body,
+        query={"redirect_to": redirect_to} if redirect_to else None,
+    )
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(authorization: str | None = Header(default=None)):
+    token = _extract_bearer_from_header(authorization)
+    if not token:
+        return JSONResponse(status_code=204, content=None, headers={"Cache-Control": "no-store"})
+    return await _proxy_supabase_auth("POST", "/logout", None, bearer_token=token)
+
+
+@app.put("/api/auth/user")
+async def auth_update_user(
+    payload: dict[str, Any] = Body(...),
+    authorization: str | None = Header(default=None),
+):
+    token = _extract_bearer_from_header(authorization)
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return await _proxy_supabase_auth(
+        "PUT",
+        "/user",
+        {"password": str(payload.get("password") or "")},
+        bearer_token=token,
+    )
+
+
+@app.post("/api/auth/verify")
+async def auth_verify(payload: dict[str, Any] = Body(...)):
+    return await _proxy_supabase_auth(
+        "POST",
+        "/verify",
+        {
+            "token_hash": str(payload.get("token_hash") or ""),
+            "type": str(payload.get("type") or "recovery"),
+        },
+    )
 
 
 @app.get("/api/chats")
