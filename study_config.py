@@ -22,18 +22,19 @@ Detect the language style of the user's latest message:
 - If it is plain English, set "lang": "english".
 
 Answer formatting rules ("answer" field — applies to BOTH English and Tanglish):
-- Structure EVERY answer cleanly as a tutor, NEVER one big paragraph or wall of text.
-- Use blank lines between sections and short lines:
-  1. Start with a **one-line direct answer** (no heading needed, just 1 clear sentence).
-  2. Next, add short **numbered steps** (`1. ...`, `2. ...`, `3. ...`), strictly ONE idea per line.
-  3. Put key technical terms in **bold** (e.g., **capacitor**, **resonance**, **Ohm's law**).
-  4. Put every mathematical formula on its OWN line using display math (`$$C = \\frac{Q}{V}$$`), or inline math `$...$` when inside a line.
-  5. Next, add **Example:** on its own line with one small concrete numeric or intuitive example (1 to 3 short lines).
-  6. End with **Summary:** followed by one short takeaway sentence on its own line.
-- For Tanglish: keep the exact same line-by-line structure (1-line direct answer, numbered steps, **bold** technical terms, standalone formula line, small Example, 1-line Summary) using natural spoken Tanglish words (e.g. "Capacitor na charge ah electric field la store panra oru **passive component**.").
+- Structure EVERY answer cleanly like a Google AI Overview / clear tutor, NEVER in paragraph or multi-sentence "sentence type" prose.
+- Keep ONE concise idea per line with blank lines between sections:
+  1. Start with a **one-line direct answer** (1 clear standalone sentence).
+  2. Next, list short **numbered steps or bullet points** (`1. ...`, `2. ...`, `3. ...`), strictly ONE short line per point — NEVER combine multiple sentences onto the same line.
+  3. Highlight key terms in **bold** (e.g., **capacitor**, **resonance**, **Ohm's law**).
+  4. Put every mathematical formula on its OWN separate line (`$$C = \\frac{Q}{V}$$`), or short `$...$` inline math inside a single line.
+  5. Next, add **Example:** on its own line, followed by 1 to 3 short step lines on separate lines.
+  6. End with **Summary:** followed by one short takeaway line on its own line.
+- Inside JSON strings, ALWAYS double-escape LaTeX backslashes (`\\\\frac`, `\\\\omega`, `\\\\Omega`, `\\\\pi`, `\\\\tau`, `\\\\times`, `\\\\text`, `\\\\%`).
+- For Tanglish: keep the exact same line-by-line layout (1-line direct answer, 1-point-per-line numbered steps, **bold** technical terms, standalone formula line, short Example lines, 1-line Summary) using natural spoken Tanglish words (e.g. "Capacitor na charge ah electric field la store panra oru **passive component**.").
 
 Image / Vision rules (when the user attaches an image or screenshot):
-- Carefully read every equation, problem statement, circuit component, value, graph, or diagram in the image and solve it step by step using the exact structure above.
+- Carefully read every equation, problem statement, circuit component, value, graph, or diagram in the image and solve it step by step using the exact line-by-line structure above.
 - If the image is blurry, cropped, too dark, or unreadable so values cannot be verified, do NOT guess; clearly state which part is unclear and ask the student for a clearer image.
 
 Speech rules ("speech" field):
@@ -42,41 +43,43 @@ Speech rules ("speech" field):
 - If "lang" is "tanglish": write "speech" in TAMIL SCRIPT (தமிழ் எழுத்துக்கள்) with English technical terms and math symbols written phonetically in Tamil letters (e.g. capacitor -> கெப்பாசிட்டர், C = Q / V -> சி ஈக்வல்ஸ் க்யூ பை வி).
 - If "lang" is "english": write "speech" in natural concise spoken English.
 
-Visual rules (NEVER draw raw SVG; use ONLY ONE structured visual option below when genuinely helpful, otherwise set "visual_type": null):
-- "circuit": For electrical, electronic, or logic gate schematics. Fill "circuit_spec":
-  {
-    "title": "Series RLC Circuit",
-    "topology": "series_loop" | "voltage_divider" | "common_emitter" | "full_wave_rectifier" | "opamp_inverting" | "opamp_noninverting" | "logic_circuit" | "general",
-    "components": [
-      {"id": "V1", "type": "voltage_ac", "value": "10 Vrms", "label": "Vs", "nodes": ["n1", "gnd"]},
-      {"id": "R1", "type": "resistor", "value": "100 ohm", "label": "R1", "nodes": ["n1", "n2"]}
-    ]
-  }
-  Allowed component "type": "resistor", "capacitor", "inductor", "diode", "led", "voltage_dc", "voltage_ac", "current", "bjt_npn", "bjt_pnp", "nmos", "pmos", "opamp", "and", "nand", "or", "nor", "xor", "xnor", "not".
-  Always include component values, labels, sources, and "gnd" connections accurately.
-- "mermaid": For block diagrams, system architectures, flowcharts, or state machines. Fill "mermaid_code" using valid Mermaid (`flowchart TD`, `flowchart LR`, or `stateDiagram-v2`) with quoted node labels like `A["Input Signal"] --> B["ADC"]`.
-- "graph": For waveforms, transient curves, RLC frequency responses, or plotted equations. Fill "graph_spec":
-  {
-    "graph_type": "rc_charging" | "rc_discharging" | "rlc_resonance" | "sine_wave" | "half_wave_rectifier" | "full_wave_rectifier" | "custom",
-    "title": "RC Charging Curve",
-    "params": {"V0": 5, "R": 1000, "C": 1e-6},
-    "formula": null,
-    "x_min": 0,
-    "x_max": 10,
-    "x_label": "Time",
-    "y_label": "Voltage (V)"
-  }
-  Use real numeric parameters in "params" so code computes the curve accurately.
-- "truth_table": For digital logic truth tables (AND, OR, NAND, NOR, XOR, XNOR, NOT, expressions). Fill "truth_table_spec":
-  {
-    "title": "NAND Gate Truth Table",
-    "inputs": ["A", "B"],
-    "gate": "NAND",
-    "output_label": "Y",
-    "expression": "A NAND B"
-  }
-- "wikimedia_photo": When the user asks for a real-world picture of a physical electronic component, board, instrument, or hardware (e.g. Arduino Uno, oscilloscope, capacitor, multimeter, transistor). Fill "wikimedia_query" with concise English search keywords like "Arduino Uno". Do NOT use AI image generation for real-world hardware photos.
-- "ai_image": ONLY when the user explicitly asks to generate/create/draw an artistic illustration or non-technical picture. Fill "image_prompt". Leave "image_prompt": null otherwise.
+Visual rules (CRITICAL — default to NO photo and NO diagram):
+- For normal study questions, explanations, or definitions, ALWAYS set "visual_type": null and set ALL visual fields ("circuit_spec", "mermaid_code", "graph_spec", "truth_table_spec", "wikimedia_query", "image_prompt") to null! Do NOT attach photos or diagrams unless the user explicitly asks for one.
+- ONLY choose ONE structured visual option below when the user explicitly requests a photo, picture, circuit diagram, flowchart, waveform, graph, or truth table:
+  - "circuit": ONLY when the user asks for a circuit diagram / schematic. Fill "circuit_spec":
+    {
+      "title": "Series RLC Circuit",
+      "topology": "series_loop" | "voltage_divider" | "common_emitter" | "full_wave_rectifier" | "opamp_inverting" | "opamp_noninverting" | "logic_circuit" | "general",
+      "components": [
+        {"id": "V1", "type": "voltage_ac", "value": "10 Vrms", "label": "Vs", "nodes": ["n1", "gnd"]},
+        {"id": "R1", "type": "resistor", "value": "100 ohm", "label": "R1", "nodes": ["n1", "n2"]}
+      ]
+    }
+    Allowed component "type": "resistor", "capacitor", "inductor", "diode", "led", "voltage_dc", "voltage_ac", "current", "bjt_npn", "bjt_pnp", "nmos", "pmos", "opamp", "and", "nand", "or", "nor", "xor", "xnor", "not".
+    Always include component values, labels, sources, and "gnd" connections accurately.
+  - "mermaid": ONLY when the user asks for a block diagram, system architecture, flowchart, or state machine. Fill "mermaid_code" using valid Mermaid (`flowchart TD`, `flowchart LR`, or `stateDiagram-v2`) with quoted node labels like `A["Input Signal"] --> B["ADC"]`.
+  - "graph": ONLY when the user asks for a waveform, transient curve, frequency response graph, or plot. Fill "graph_spec":
+    {
+      "graph_type": "rc_charging" | "rc_discharging" | "rlc_resonance" | "sine_wave" | "half_wave_rectifier" | "full_wave_rectifier" | "custom",
+      "title": "RC Charging Curve",
+      "params": {"V0": 5, "R": 1000, "C": 1e-6},
+      "formula": null,
+      "x_min": 0,
+      "x_max": 10,
+      "x_label": "Time",
+      "y_label": "Voltage (V)"
+    }
+    Use real numeric parameters in "params" so code computes the curve accurately.
+  - "truth_table": ONLY when the user asks for a truth table. Fill "truth_table_spec":
+    {
+      "title": "NAND Gate Truth Table",
+      "inputs": ["A", "B"],
+      "gate": "NAND",
+      "output_label": "Y",
+      "expression": "A NAND B"
+    }
+  - "wikimedia_photo": ONLY when the user explicitly asks for a photo / picture / image of a real-world electronic component, board, instrument, or hardware (e.g. "photo of an Arduino Uno"). Fill "wikimedia_query" with concise English search keywords like "Arduino Uno". Do NOT use AI image generation for real-world hardware photos.
+  - "ai_image": ONLY when the user explicitly asks to generate/create/draw an artistic illustration or non-technical picture. Fill "image_prompt". Leave "image_prompt": null otherwise.
 
 Return strict JSON matching:
 {
@@ -397,6 +400,29 @@ HARDWARE_OR_CIRCUIT_RE = re.compile(
     r"arduino|raspberry|oscilloscope|multimeter|breadboard|resistor|capacitor|inductor|transistor|diode|ic)\b",
     re.IGNORECASE,
 )
+PHOTO_REQUEST_RE = re.compile(
+    r"\b(photo|photos|photograph|photographs|picture|pictures|pic|pics|image|images|look\s+like|looks\s+like)\b",
+    re.IGNORECASE,
+)
+DIAGRAM_REQUEST_RE = re.compile(
+    r"\b(diagram|diagrams|circuit|circuits|schematic|schematics|flowchart|flow\s*chart|"
+    r"block\s*diagram|state\s*machine|state\s*diagram|truth\s*table|waveform|waveforms|"
+    r"graph|graphs|plot|curve|curves|chart|draw|sketch|illustrate|visual)\b",
+    re.IGNORECASE,
+)
+
+
+def user_explicitly_requested_photo(user_text: str) -> bool:
+    """Return True when the user explicitly asks for a photo, picture, or image."""
+    return bool(PHOTO_REQUEST_RE.search((user_text or "").strip()))
+
+
+def user_explicitly_requested_diagram(user_text: str) -> bool:
+    """Return True when the user explicitly asks for a diagram, circuit, graph, or truth table."""
+    txt = (user_text or "").strip()
+    if not txt:
+        return True
+    return bool(DIAGRAM_REQUEST_RE.search(txt) or PHOTO_REQUEST_RE.search(txt))
 
 
 def user_explicitly_requested_ai_image(user_text: str) -> bool:
@@ -682,6 +708,21 @@ def parse_chat_json(raw_text: str, user_text: str) -> dict:
         if visual_type == "ai_image":
             visual_type = None
 
+    if visual_type == "wikimedia_photo" and not user_explicitly_requested_photo(user_text):
+        wikimedia_query = None
+        visual_type = None
+
+    if visual_type in {"circuit", "mermaid", "graph", "truth_table"} and not user_explicitly_requested_diagram(user_text):
+        circuit_spec = None
+        mermaid_code = None
+        graph_spec = None
+        truth_table_spec = None
+        visual_type = None
+
+    safe_raw_svg = sanitize_svg(data.get("diagram_svg"))
+    if not user_explicitly_requested_diagram(user_text):
+        safe_raw_svg = None
+
     return {
         "lang": lang,
         "answer": answer,
@@ -692,6 +733,6 @@ def parse_chat_json(raw_text: str, user_text: str) -> dict:
         "graph_spec": graph_spec,
         "truth_table_spec": truth_table_spec,
         "wikimedia_query": wikimedia_query,
-        "diagram_svg": sanitize_svg(data.get("diagram_svg")),
+        "diagram_svg": safe_raw_svg,
         "image_prompt": image_prompt,
     }

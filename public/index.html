@@ -105,9 +105,20 @@
       </div>
       <div class="bar" id="inputBar">
         <input id="imgInput" type="file" accept="image/png,image/jpeg,image/webp" hidden>
-        <input id="inp" placeholder="Type, paste image, or press the mic..." autocomplete="off">
-        <button class="rb rb-sec" id="uploadImgBtn" type="button" title="Upload image (PNG, JPG, WEBP)" aria-label="Upload image">🖼️</button>
-        <button class="rb rb-sec" id="shotBtn" type="button" title="Take screenshot" aria-label="Take screenshot">📷</button>
+        <div class="plus-wrap" id="plusWrap">
+          <button class="plus-btn" id="plusMenuBtn" type="button" title="Add photo or screenshot" aria-label="Add photo or screenshot" aria-haspopup="true" aria-expanded="false">+</button>
+          <div class="plus-menu" id="plusMenu" hidden role="menu">
+            <button class="plus-item" id="uploadImgBtn" type="button" role="menuitem">
+              <span class="plus-ic" aria-hidden="true">🖼️</span>
+              <span>Add photo</span>
+            </button>
+            <button class="plus-item" id="shotBtn" type="button" role="menuitem">
+              <span class="plus-ic" aria-hidden="true">📷</span>
+              <span>Take screenshot</span>
+            </button>
+          </div>
+        </div>
+        <input id="inp" placeholder="Type, paste photo, or press the mic..." autocomplete="off">
         <button class="rb" id="mic" type="button" title="Record voice" aria-label="Record voice">🎤</button>
         <button class="rb" id="send" type="button" title="Send message" aria-label="Send message">➤</button>
       </div>

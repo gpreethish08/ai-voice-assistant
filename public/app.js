@@ -1,3 +1,6 @@
+const plusWrap = $("plusWrap");
+const plusMenuBtn = $("plusMenuBtn");
+const plusMenu = $("plusMenu");
 const uploadImgBtn = $("uploadImgBtn");
 const shotBtn = $("shotBtn");
 const imgInput = $("imgInput");
@@ -557,6 +560,11 @@ function renderSidebar() {
   }
 }
 
+function closePlusMenu() {
+  if (plusMenu) plusMenu.hidden = true;
+  if (plusMenuBtn) plusMenuBtn.setAttribute("aria-expanded", "false");
+}
+
 function clearPendingImage() {
   pendingImage = null;
   if (imgPreviewThumb) imgPreviewThumb.removeAttribute("src");
@@ -566,6 +574,7 @@ function clearPendingImage() {
 
 function resetActiveUI(showWelcomeBubble) {
   sessionSeq += 1;
+  closePlusMenu();
   if (isRecording) {
     isRecording = false;
     micBtn.classList.remove("rec");
@@ -1329,8 +1338,29 @@ inp.onkeydown = (e) => {
   if (e.key === "Enter") ask(inp.value, "text");
 };
 
+if (plusMenuBtn && plusMenu) {
+  plusMenuBtn.onclick = (e) => {
+    e.stopPropagation();
+    if (isBusy || isRecording) return;
+    const willOpen = Boolean(plusMenu.hidden);
+    plusMenu.hidden = !willOpen;
+    plusMenuBtn.setAttribute("aria-expanded", String(willOpen));
+  };
+  document.addEventListener("click", (e) => {
+    if (plusMenu && !plusMenu.hidden && plusWrap && !plusWrap.contains(e.target)) {
+      closePlusMenu();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && plusMenu && !plusMenu.hidden) {
+      closePlusMenu();
+    }
+  });
+}
+
 if (uploadImgBtn && imgInput) {
   uploadImgBtn.onclick = () => {
+    closePlusMenu();
     if (isBusy || isRecording) return;
     imgInput.click();
   };
@@ -1342,7 +1372,10 @@ if (uploadImgBtn && imgInput) {
 }
 
 if (shotBtn) {
-  shotBtn.onclick = () => captureDesktopOrBrowserScreen();
+  shotBtn.onclick = () => {
+    closePlusMenu();
+    captureDesktopOrBrowserScreen();
+  };
 }
 
 if (window.studyBuddyDesktop && typeof window.studyBuddyDesktop.onScreenshotCaptured === "function") {
